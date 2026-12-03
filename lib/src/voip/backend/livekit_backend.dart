@@ -314,8 +314,13 @@ class LiveKitBackend extends CallBackend {
     );
     final txid =
         VoIP.customTxid ?? groupCall.client.generateUniqueTransactionId();
-    final mustEncrypt =
-        groupCall.room.encrypted && groupCall.client.encryptionEnabled;
+    // Agent-Ecosystem (03.12.2026, L13b): dieselbe Regel wie in Room._sendContent —
+    // Medienschlüssel und Anrufereignisse nie unverschlüsselt, wenn der Raum
+    // verschlüsselt ist.
+    if (groupCall.room.encrypted && !groupCall.client.encryptionEnabled) {
+      throw VerschluesselungNichtBereit(groupCall.room.id);
+    }
+    final mustEncrypt = groupCall.room.encrypted;
 
     // could just combine the two but do not want to rewrite the enc thingy
     // wrappers here again.
