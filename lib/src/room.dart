@@ -136,6 +136,34 @@ class Room {
     partial = false;
   }
 
+  /// Agent-Ecosystem (03.12.2026, Sicherheitskorrektur): Entscheidet für JEDEN
+  /// Datei-Upload, ob verschlüsselt wird — und sendet in einem verschlüsselten
+  /// Raum nie still unverschlüsselt.
+  ///
+  /// Anlass: Am 03.12.2026 ging aus der Mac-App ein Bild in einen verschlüsselten
+  /// Raum, dessen Ereignis Megolm-verschlüsselt war, dessen Datei und Vorschaubild
+  /// aber im Klartext in der Medienablage lagen (`url` statt `file`). Die alte
+  /// Entscheidung `encrypted && client.encryptionEnabled` fiel VOR dem Hochladen
+  /// und ergab falsch, sobald eines von beiden in diesem Augenblick (noch) nicht
+  /// galt; das spätere Senden verschlüsselte dann trotzdem.
+  ///
+  /// * Raumzustand noch nicht vollständig geladen: zuerst [postLoad], dann
+  ///   erneut prüfen.
+  /// * Raum verschlüsselt, Verschlüsselung des Clients aber nicht bereit:
+  ///   [DateiVerschluesselungNichtBereit] — der Aufrufer bricht ab, statt die
+  ///   Datei unverschlüsselt hochzuladen.
+  /// * Raum unverschlüsselt: `false`.
+  Future<bool> dateiVerschluesselungErzwingen() async {
+    if (!encrypted && partial) {
+      await postLoad();
+    }
+    if (!encrypted) return false;
+    if (!client.encryptionEnabled) {
+      throw DateiVerschluesselungNichtBereit(id);
+    }
+    return true;
+  }
+
   /// Returns the [Event] for the given [typeKey] and optional [stateKey].
   /// If no [stateKey] is provided, it defaults to an empty string.
   /// This returns either a `StrippedStateEvent` for rooms with membership
@@ -1037,11 +1065,30 @@ class Room {
       rethrow;
     }
 
+    // Nie still unverschlüsselt in einen verschlüsselten Raum (03.12.2026).
+    final bool dateiVerschluesseln;
+    try {
+      dateiVerschluesseln = await dateiVerschluesselungErzwingen();
+    } catch (_) {
+      syncUpdate
+              .rooms!
+              .join!
+              .values
+              .first
+              .timeline!
+              .events!
+              .first
+              .unsigned![messageSendingStatusKey] =
+          EventStatus.error.intValue;
+      await _handleFakeSync(syncUpdate);
+      rethrow;
+    }
+
     MatrixFile? uploadThumbnail =
         thumbnail; // ignore: omit_local_variable_types
     EncryptedFile? encryptedFile;
     EncryptedFile? encryptedThumbnail;
-    if (encrypted && client.fileEncryptionEnabled) {
+    if (dateiVerschluesseln) {
       syncUpdate
               .rooms!
               .join!
@@ -1296,7 +1343,14 @@ class Room {
       await _handleFakeSync(syncUpdate);
     }
 
-    final verschluesseln = encrypted && client.encryptionEnabled;
+    // Nie still unverschlüsselt in einen verschlüsselten Raum (03.12.2026).
+    final bool verschluesseln;
+    try {
+      verschluesseln = await dateiVerschluesselungErzwingen();
+    } catch (_) {
+      await fehlerMarkieren();
+      rethrow;
+    }
     final GestreamterUploadErgebnis ergebnis;
     Uri? thumbnailUploadResp;
     EncryptedFile? encryptedThumbnail;
@@ -3240,3 +3294,17 @@ class Room {
 }
 
 enum EncryptionHealthState { allVerified, unverifiedDevices }
+
+/// Agent-Ecosystem (03.12.2026): Der Raum ist verschlüsselt, die Verschlüsselung
+/// des Clients ist aber (noch) nicht bereit. Eine Datei wird dann NICHT gesendet —
+/// lieber ein sichtbarer Fehler als ein Klartext-Upload in einen verschlüsselten
+/// Raum. Siehe [Room.dateiVerschluesselungErzwingen].
+class DateiVerschluesselungNichtBereit implements Exception {
+  final String roomId;
+  const DateiVerschluesselungNichtBereit(this.roomId);
+
+  @override
+  String toString() =>
+      'DateiVerschluesselungNichtBereit: Raum $roomId ist verschlüsselt, die '
+      'Verschlüsselung ist nicht bereit — Datei nicht gesendet.';
+}
