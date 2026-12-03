@@ -1481,7 +1481,18 @@ class Room {
   }) async {
     txid ??= client.generateUniqueTransactionId();
 
-    final mustEncrypt = encrypted && client.encryptionEnabled;
+    // Agent-Ecosystem (03.12.2026, Sicherheitskorrektur): nie Klartext in einen
+    // verschlüsselten Raum. Upstream sendete hier unverschlüsselt, sobald die
+    // Verschlüsselung des Clients nicht bereit war (`encrypted &&
+    // client.encryptionEnabled` ergab falsch). Jetzt: unvollständigen Raumzustand
+    // erst nachladen, dann verschlüsseln oder abbrechen.
+    if (!encrypted && partial) {
+      await postLoad();
+    }
+    if (encrypted && !client.encryptionEnabled) {
+      throw VerschluesselungNichtBereit(id);
+    }
+    final mustEncrypt = encrypted;
 
     final sendMessageContent = mustEncrypt
         ? await client.encryption!.encryptGroupMessagePayload(
@@ -1663,6 +1674,9 @@ class Room {
           await Future.delayed(Duration(milliseconds: e.retryAfterMs!));
         } else if (e is MatrixException ||
             e is EventTooLarge ||
+            // nicht wiederholen: die Nachricht wird als fehlgeschlagen markiert
+            // (Rückgabe null), nie im Klartext gesendet
+            e is VerschluesselungNichtBereit ||
             DateTime.now().isAfter(timeoutDate)) {
           Logs().w('Problem while sending message', e, s);
           syncUpdate
@@ -3299,12 +3313,26 @@ enum EncryptionHealthState { allVerified, unverifiedDevices }
 /// des Clients ist aber (noch) nicht bereit. Eine Datei wird dann NICHT gesendet —
 /// lieber ein sichtbarer Fehler als ein Klartext-Upload in einen verschlüsselten
 /// Raum. Siehe [Room.dateiVerschluesselungErzwingen].
-class DateiVerschluesselungNichtBereit implements Exception {
-  final String roomId;
-  const DateiVerschluesselungNichtBereit(this.roomId);
+class DateiVerschluesselungNichtBereit extends VerschluesselungNichtBereit {
+  const DateiVerschluesselungNichtBereit(super.roomId);
 
   @override
   String toString() =>
       'DateiVerschluesselungNichtBereit: Raum $roomId ist verschlüsselt, die '
       'Verschlüsselung ist nicht bereit — Datei nicht gesendet.';
+}
+
+/// Agent-Ecosystem (03.12.2026): Der Raum ist verschlüsselt, die Verschlüsselung
+/// des Clients ist aber (noch) nicht bereit. Es wird NICHTS gesendet — weder
+/// Nachricht noch Datei gehen im Klartext in einen verschlüsselten Raum.
+/// [Room.sendEvent] markiert die Nachricht als fehlgeschlagen und gibt `null`
+/// zurück; die Datei-Wege werfen [DateiVerschluesselungNichtBereit].
+class VerschluesselungNichtBereit implements Exception {
+  final String roomId;
+  const VerschluesselungNichtBereit(this.roomId);
+
+  @override
+  String toString() =>
+      'VerschluesselungNichtBereit: Raum $roomId ist verschlüsselt, die '
+      'Verschlüsselung ist nicht bereit — nichts gesendet.';
 }

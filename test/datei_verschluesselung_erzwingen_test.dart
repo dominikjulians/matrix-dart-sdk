@@ -113,6 +113,42 @@ void main() {
       },
     );
 
+    bool gesendet() =>
+        FakeMatrixApi.calledEndpoints.keys.any((k) => k.contains('/send/'));
+
+    test('L12 Textnachricht: verschlüsselter Raum ohne bereite Verschlüsselung '
+        'sendet nichts, auch keinen Klartext', () async {
+      if (client.encryptionEnabled) {
+        markTestSkipped('Verschlüsselung in diesem Lauf verfügbar');
+        return;
+      }
+      final r = raum('!geheim4:fakeServer.notExisting', verschluesselt: true);
+      final id = await r.sendTextEvent('streng geheim', txid: 'txtext1');
+      expect(id, isNull, reason: 'als fehlgeschlagen markiert, nicht gesendet');
+      expect(gesendet(), isFalse);
+      final reaktion = await r.sendReaction('\$ereignis', 'ok', txid: 'txr1');
+      expect(reaktion, isNull);
+      expect(gesendet(), isFalse);
+    });
+
+    test(
+      'L12 Textnachricht: Raumzustand unvollständig wird erst nachgeladen',
+      () async {
+        final r = raum('!halb2:fakeServer.notExisting', partial: true);
+        await r.sendTextEvent('hallo', txid: 'txtext2');
+        expect(r.partial, isFalse, reason: 'postLoad muss gelaufen sein');
+      },
+    );
+
+    test(
+      'L12 Textnachricht: unverschlüsselter Raum sendet weiter normal',
+      () async {
+        final r = raum('!klar3:fakeServer.notExisting');
+        await r.sendTextEvent('hallo', txid: 'txtext3');
+        expect(gesendet(), isTrue);
+      },
+    );
+
     test(
       'unverschlüsselter Raum: sendFileEvent lädt weiter normal hoch',
       () async {
