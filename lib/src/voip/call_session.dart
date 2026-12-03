@@ -1836,7 +1836,12 @@ class CallSession {
   }) async {
     Logs().d('[VOIP] sending content type $type, with conf: $content');
     txid ??= VoIP.customTxid ?? client.generateUniqueTransactionId();
-    final mustEncrypt = room.encrypted && client.encryptionEnabled;
+    // Agent-Ecosystem (03.12.2026, L13): dieselbe Regel wie in Room._sendContent —
+    // Anruf-Signalisierung nie im Klartext in einen verschlüsselten Raum.
+    if (room.encrypted && !client.encryptionEnabled) {
+      throw VerschluesselungNichtBereit(room.id);
+    }
+    final mustEncrypt = room.encrypted;
 
     // opponentDeviceId is only set for a few events during group calls,
     // therefore only group calls use to-device messages for call events
