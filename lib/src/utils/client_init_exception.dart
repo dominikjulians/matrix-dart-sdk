@@ -14,6 +14,14 @@ class ClientInitException implements Exception {
   final String? deviceName;
   final String? olmAccount;
 
+  /// `true`, wenn `init()` an einer gespeicherten Sitzung scheiterte und die
+  /// Datenbank deshalb NICHT geleert wurde (22.12.2026): Konto, Olm-Konto und
+  /// Raumschlüssel liegen unverändert in der Datenbank, nur der
+  /// Arbeitsspeicher des Clients ist zurückgesetzt — `init()` darf erneut
+  /// gerufen werden. `false` nach einer gescheiterten frischen Anmeldung
+  /// (`newToken`); dort wurde wie bisher `clear()` gerufen.
+  final bool datenbankErhalten;
+
   ClientInitException(
     this.originalException, {
     this.homeserver,
@@ -22,6 +30,7 @@ class ClientInitException implements Exception {
     this.deviceId,
     this.deviceName,
     this.olmAccount,
+    this.datenbankErhalten = false,
   });
 
   @override

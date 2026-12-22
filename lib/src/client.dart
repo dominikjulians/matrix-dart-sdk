@@ -2110,6 +2110,11 @@ class Client extends MatrixApi {
     String? olmAccount;
     String? accessToken;
     String? userID;
+    // Start leert nie (22.12.2026): Scheitert init() ohne [newToken], obwohl
+    // ein Konto gespeichert ist — oder bevor überhaupt gelesen werden konnte,
+    // ob eines gespeichert ist —, bleibt die Datenbank unangetastet.
+    var kontoGelesen = false;
+    var kontoGespeichert = false;
     try {
       onInitStateChanged?.call(InitState.initializing);
       Logs().i('Initialize client $clientName');
@@ -2122,6 +2127,7 @@ class Client extends MatrixApi {
       _groupCallSessionId = randomAlpha(12);
 
       final account = await database.getClient(clientName);
+      kontoGelesen = true;
       newRefreshToken ??= account?.tryGet<String>('refresh_token');
       newOidcClientId ??= account?.tryGet<String>('oidc_client_id');
       // can have discovery_information so make sure it also has the proper
@@ -2130,6 +2136,7 @@ class Client extends MatrixApi {
           account['homeserver_url'] != null &&
           account['user_id'] != null &&
           account['token'] != null) {
+        kontoGespeichert = true;
         _id = account['client_id'];
         homeserver = Uri.parse(account['homeserver_url']);
         accessToken = this.accessToken = account['token'];
@@ -2296,6 +2303,15 @@ class Client extends MatrixApi {
       Logs().wtf('Client initialization failed', e, s);
       onLoginStateChanged.addError(e, s);
       onInitStateChanged?.call(InitState.error);
+      // Start leert nie (22.12.2026): Bis dahin rief dieser Zweig bei JEDEM
+      // Fehler clear() — eine einmal gesperrte Datei („database is locked“)
+      // beim Schreiben des Kontos kostete Anmeldung, Olm-Konto und alle
+      // Raumschlüssel; scheiterte auch das Leeren, wurde die Datei gelöscht.
+      // Ohne neues Token ist das die gespeicherte Sitzung: nur den
+      // Arbeitsspeicher zurücksetzen, damit init() erneut laufen kann. Eine
+      // frische Anmeldung ([newToken]) räumt wie bisher auf.
+      final datenbankErhalten =
+          newToken == null && (kontoGespeichert || !kontoGelesen);
       final clientInitException = ClientInitException(
         e,
         homeserver: homeserver,
@@ -2304,11 +2320,46 @@ class Client extends MatrixApi {
         deviceId: deviceID,
         deviceName: deviceName,
         olmAccount: olmAccount,
+        datenbankErhalten: datenbankErhalten,
       );
-      await clear();
+      if (datenbankErhalten) {
+        await _startZustandVerwerfen();
+      } else {
+        await clear();
+      }
       throw clientInitException;
     } finally {
       _initLock = false;
+    }
+  }
+
+  /// Setzt nach einem gescheiterten [init] nur den Arbeitsspeicher zurück —
+  /// wie [clear], aber OHNE die Datenbank anzufassen (22.12.2026). Danach ist
+  /// der Client nicht angemeldet und [init] darf erneut gerufen werden; die
+  /// gespeicherte Sitzung liegt unverändert in der Datenbank. Wirft nie.
+  Future<void> _startZustandVerwerfen() async {
+    final vorher = onLoginStateChanged.value;
+    try {
+      await abortSync();
+    } catch (e, s) {
+      Logs().w('Abgleich nach Startfehler nicht angehalten', e, s);
+    }
+    _id = accessToken = _syncFilterId = homeserver = _userID = _deviceID =
+        _deviceName = _prevBatch = _trackedUserIds = null;
+    _accessTokenExpiresAt = null;
+    _rooms = [];
+    _eventsPendingDecryption.clear();
+    try {
+      await encryption?.dispose();
+    } catch (e, s) {
+      Logs().w('Verschlüsselung nach Startfehler nicht freigegeben', e, s);
+    }
+    _encryption = null;
+    // Nur melden, wenn der Client vorher als angemeldet galt (Fehler nach
+    // dem Anmelden, z. B. im ersten Abgleich). Beim gewöhnlichen Startfehler
+    // hat sich am Anmeldezustand nichts geändert.
+    if (vorher == LoginState.loggedIn || vorher == LoginState.softLoggedOut) {
+      onLoginStateChanged.add(LoginState.loggedOut);
     }
   }
 

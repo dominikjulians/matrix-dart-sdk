@@ -36,6 +36,7 @@ export 'src/room.dart';
 export 'src/timeline.dart';
 export 'src/user.dart';
 export 'src/utils/cached_profile_information.dart';
+export 'src/utils/client_init_exception.dart';
 export 'src/utils/commands_extension.dart';
 export 'src/utils/content_scanner_config.dart';
 export 'src/utils/crypto/encrypted_file.dart';
