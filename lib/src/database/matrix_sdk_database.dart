@@ -81,6 +81,25 @@ class MatrixSdkDatabase extends DatabaseApi with DatabaseFileStorage {
   /// Key is a tuple as TupleKey(roomId, eventId)
   late Box<Map> _eventsBox;
 
+  /// Fork 22.12.2026 (Speicher): Obergrenze für den Zwischenspeicher der
+  /// Ereignis-Box in Zeichen JSON, gesetzt beim Öffnen; `null` = unbegrenzt
+  /// wie vor dem 22.12.2026. Ohne Grenze hielt die Box jedes je gelesene oder
+  /// geschriebene Ereignis im Arbeitsspeicher (gemessen rund 2 Byte Heap je
+  /// Zeichen): je Raum bis [Client.zeitleisteGrenze] Ereignisse, ohne Grenze
+  /// über die Zahl der Räume — und alles darüber hinaus für immer, weil
+  /// [deleteTimelineForRoom] höchstens [loeschenHoechstens] Ereignisse über
+  /// die Box löscht und die App den Rest per SQL an der Box vorbei räumt.
+  /// 8 Millionen Zeichen sind rund 16 MB Heap; was herausfällt, liest die Box
+  /// bei Bedarf wieder aus der Datenbank.
+  static int? ereignisCacheGrenze = 8 * 1024 * 1024;
+
+  /// Einträge im Zwischenspeicher der Ereignis-Box (Messung).
+  int get ereignisCacheEintraege => _eventsBox.cacheEintraege;
+
+  /// Gezählte Zeichen im Zwischenspeicher der Ereignis-Box (Messung; 0 ohne
+  /// Grenze und im Browser).
+  int get ereignisCacheZeichen => _eventsBox.cacheZeichen;
+
   /// Key is a tuple as TupleKey(userId, deviceId)
   late Box<String> _seenDeviceIdsBox;
 
@@ -261,7 +280,8 @@ class MatrixSdkDatabase extends DatabaseApi with DatabaseFileStorage {
     _ssssCacheBox = _collection.openBox(_ssssCacheBoxName);
     _presencesBox = _collection.openBox(_presencesBoxName);
     _timelineFragmentsBox = _collection.openBox(_timelineFragmentsBoxName);
-    _eventsBox = _collection.openBox(_eventsBoxName);
+    _eventsBox = _collection.openBox(_eventsBoxName)
+      ..cacheGrenzeZeichen = ereignisCacheGrenze;
     _seenDeviceIdsBox = _collection.openBox(_seenDeviceIdsBoxName);
     _seenDeviceKeysBox = _collection.openBox(_seenDeviceKeysBoxName);
     _userProfilesBox = _collection.openBox(_userProfilesBoxName);

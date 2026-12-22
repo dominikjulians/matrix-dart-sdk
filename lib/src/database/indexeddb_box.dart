@@ -199,6 +199,16 @@ class Box<V> {
   /// delete* so that the cache does not become outdated.
   Set<String>? _quickAccessCachedKeys;
 
+  /// Fork 22.12.2026: Gegenstück zu `sqflite_box.dart`, damit
+  /// `MatrixSdkDatabase` auf beiden Plattformen dieselbe Stelle setzt. Im
+  /// Browser (IndexedDB) ist die Grenze NOCH OHNE WIRKUNG — der
+  /// Zwischenspeicher bleibt dort unbegrenzt wie bisher.
+  int? cacheGrenzeZeichen;
+
+  /// Einträge im Zwischenspeicher (Messung). Zeichen werden hier nicht gezählt.
+  int get cacheEintraege => _quickAccessCache.length;
+  int get cacheZeichen => 0;
+
   Box(this.name, this.boxCollection);
 
   Future<List<String>> getAllKeys([IDBTransaction? txn]) async {

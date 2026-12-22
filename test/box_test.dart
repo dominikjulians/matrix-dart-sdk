@@ -99,6 +99,134 @@ void main() {
       expect(await box.get('loki'), null);
     });
 
+    // 22.12.2026 (Agent Ecosystem, Speicher): Der Zwischenspeicher einer Box
+    // hielt jeden je gelesenen oder geschriebenen Wert bis zum Prozessende.
+    group('cacheGrenzeZeichen', () {
+      final gross = {'text': 'x' * 1000};
+
+      // Die Tests oben teilen sich dieselbe Datenbank im Speicher.
+      setUp(() async => db?.delete('cats'));
+
+      Future<void> zeileLoeschen(String key) =>
+          db!.delete('cats', where: 'k = ?', whereArgs: [key]);
+
+      Future<int> zeilen() async =>
+          ((await db!.rawQuery('SELECT count(*) AS n FROM cats')).first['n']
+                  as num)
+              .toInt();
+
+      test(
+        'ohne Grenze bleibt alles im Zwischenspeicher (Gegenprobe)',
+        () async {
+          if (isWeb) return;
+          final box = collection.openBox<Map>('cats');
+          for (var i = 0; i < 50; i++) {
+            await box.put('k$i', gross);
+          }
+          await zeileLoeschen('k0');
+          // Die Zeile ist weg, der Wert kommt noch aus dem Zwischenspeicher.
+          expect(await box.get('k0'), gross);
+          expect(box.cacheEintraege, 50);
+        },
+      );
+
+      test('mit Grenze fallen die ältesten Einträge heraus', () async {
+        if (isWeb) return;
+        final box = collection.openBox<Map>('cats')..cacheGrenzeZeichen = 10000;
+        for (var i = 0; i < 50; i++) {
+          await box.put('k$i', gross);
+        }
+        expect(box.cacheZeichen, lessThanOrEqualTo(10000));
+        expect(box.cacheEintraege, lessThan(12));
+        // Herausgefallen heißt: wieder aus der Datenbank gelesen.
+        expect(await box.get('k0'), gross);
+        await zeileLoeschen('k1');
+        expect(await box.get('k1'), null);
+        // Der jüngste Eintrag steht noch im Zwischenspeicher.
+        await zeileLoeschen('k49');
+        expect(await box.get('k49'), gross);
+      });
+
+      test('ein Treffer zählt als Benutzung', () async {
+        if (isWeb) return;
+        final box = collection.openBox<Map>('cats')..cacheGrenzeZeichen = 5500;
+        for (var i = 0; i < 5; i++) {
+          await box.put('k$i', gross);
+        }
+        expect(await box.get('k0'), gross); // k0 ist jetzt der jüngste
+        await box.put('k5', gross); // verdrängt k1, nicht k0
+        await zeileLoeschen('k0');
+        await zeileLoeschen('k1');
+        expect(await box.get('k0'), gross);
+        expect(await box.get('k1'), null);
+      });
+
+      test('in einer Transaktion Geschriebenes bleibt bis zum Abschluss '
+          'lesbar, danach gilt die Grenze', () async {
+        if (isWeb) return;
+        final box = collection.openBox<Map>('cats')..cacheGrenzeZeichen = 10000;
+        await box.put('alt', data);
+        await collection.transaction(() async {
+          for (var i = 0; i < 50; i++) {
+            await box.put('k$i', gross);
+          }
+          await box.delete('alt');
+          // Noch nichts davon steht in der Datenbank.
+          expect(await zeilen(), 1);
+          for (var i = 0; i < 50; i++) {
+            expect(await box.get('k$i'), gross, reason: 'k$i');
+          }
+          expect(await box.get('alt'), null);
+          expect(await box.getAll(['k0', 'alt', 'k49']), [gross, null, gross]);
+        });
+        expect(box.cacheZeichen, lessThanOrEqualTo(10000));
+        expect(box.cacheEintraege, lessThan(12));
+        expect(await zeilen(), 50);
+        expect(await box.get('k0'), gross);
+        expect(await box.get('alt'), null);
+      });
+
+      test('gelöschte Schlüssel bleiben nicht als Platzhalter stehen', () async {
+        if (isWeb) return;
+        final box = collection.openBox<Map>('cats')
+          ..cacheGrenzeZeichen = 1000000;
+        for (var i = 0; i < 50; i++) {
+          await box.put('k$i', data);
+        }
+        await collection.transaction(() async {
+          await box.deleteAll([for (var i = 0; i < 25; i++) 'k$i']);
+        });
+        await box.delete('k25');
+        expect(box.cacheEintraege, 24);
+        expect(await box.get('k3'), null);
+        expect(await box.get('k25'), null);
+        expect(await box.get('k26'), data);
+      });
+
+      test('auch „gibt es nicht“ zählt gegen die Grenze', () async {
+        if (isWeb) return;
+        final box = collection.openBox<Map>('cats')..cacheGrenzeZeichen = 400;
+        for (var i = 0; i < 500; i++) {
+          expect(await box.get('fehlt-$i'), null);
+        }
+        expect(box.cacheEintraege, lessThan(60));
+      });
+
+      test('ein während der Abfrage geschriebener Wert gilt', () async {
+        if (isWeb) return;
+        final box = collection.openBox<Map>('cats')..cacheGrenzeZeichen = 10000;
+        await box.put('fluffy', data);
+        box.clearQuickAccessCache();
+        await collection.transaction(() async {
+          final lesen = box.get('fluffy'); // Abfrage unterwegs
+          await box.put('fluffy', data2); // gesammelt, noch nicht gespeichert
+          await lesen;
+          expect(await box.get('fluffy'), data2);
+        });
+        expect(await box.get('fluffy'), data2);
+      });
+    });
+
     test('Box.close', () async {
       await collection.close();
     });
