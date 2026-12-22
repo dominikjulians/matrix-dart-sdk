@@ -116,6 +116,16 @@ class BoxCollection with ZoneTransactionMixin {
 
   Batch? _activeBatch;
 
+  /// Fork 22.12.2026 (Speicher): Tiefe laufender [transaction]-Aufrufe und
+  /// die Boxen mit begrenztem Zwischenspeicher, die darin geschrieben haben.
+  /// Verdrängt wird erst nach dem Abschluss der äußersten Transaktion — bis
+  /// dahin steht das Geschriebene nur im Zwischenspeicher, nicht in der
+  /// Datenbank ([Box.cacheGrenzeZeichen]).
+  int _transaktionsTiefe = 0;
+  final Set<Box> _zuBegrenzen = {};
+
+  bool get _schreibtGesammelt => _transaktionsTiefe > 0 || _activeBatch != null;
+
   Future<void> transaction(
     Future<void> Function() action, {
     List<String>? boxNames,
@@ -124,9 +134,21 @@ class BoxCollection with ZoneTransactionMixin {
     final db = await _bereit;
     final batch = db.batch();
     _activeBatch = batch;
-    await action();
-    _activeBatch = null;
-    await batch.commit(noResult: true);
+    _transaktionsTiefe++;
+    try {
+      await action();
+      _activeBatch = null;
+      await batch.commit(noResult: true);
+    } finally {
+      _transaktionsTiefe--;
+      if (_transaktionsTiefe == 0 && _activeBatch == null) {
+        final boxen = _zuBegrenzen.toList();
+        _zuBegrenzen.clear();
+        for (final box in boxen) {
+          box._nachTransaktion();
+        }
+      }
+    }
   });
 
   /// Fork 31.10.2026: [aktion] exklusiv auf der Verbindung (unter der
@@ -196,6 +218,99 @@ class Box<V> {
   /// Once the keys are cached, they need to be updated when changed in put and
   /// delete* so that the cache does not become outdated.
   Set<String>? _quickAccessCachedKeys;
+
+  /// Fork 22.12.2026 (Speicher): Obergrenze des Zwischenspeichers dieser Box
+  /// in Zeichen des gespeicherten Textes (JSON); `null` = unbegrenzt, wie
+  /// bisher. Ohne Grenze bleibt JEDER je gelesene oder geschriebene Wert bis
+  /// zum Ende des Prozesses im Arbeitsspeicher — gemessen an der Ereignis-Box:
+  /// rund 2 Byte Heap je Zeichen, auch nachdem die Zeile aus der Datenbank
+  /// gelöscht ist. Mit Grenze fallen die am längsten nicht benutzten Einträge
+  /// heraus (sie werden bei Bedarf wieder aus der Datenbank gelesen), und
+  /// gelöschte Schlüssel bleiben nicht als Platzhalter stehen. Was in einer
+  /// laufenden Transaktion geschrieben oder gelöscht wurde, bleibt bis zu
+  /// ihrem Abschluss im Zwischenspeicher — erst dann steht es in der
+  /// Datenbank.
+  int? get cacheGrenzeZeichen => _cacheGrenzeZeichen;
+  int? _cacheGrenzeZeichen;
+  set cacheGrenzeZeichen(int? grenze) {
+    _cacheGrenzeZeichen = grenze;
+    if (grenze == null) {
+      _cacheGroesse.clear();
+      _geloescht.clear();
+      _cacheZeichen = 0;
+      return;
+    }
+    // Größen bisheriger Einträge sind unbekannt: neu anfangen.
+    clearQuickAccessCache();
+  }
+
+  final Map<String, int> _cacheGroesse = {};
+  final Set<String> _geloescht = {};
+  int _cacheZeichen = 0;
+
+  /// Einträge und gezählte Zeichen im Zwischenspeicher (Messung, Tests).
+  int get cacheEintraege => _quickAccessCache.length;
+  int get cacheZeichen => _cacheZeichen;
+
+  void _merken(String key, V? value, int groesse, {bool geloescht = false}) {
+    if (_cacheGrenzeZeichen == null) {
+      _quickAccessCache[key] = value;
+      return;
+    }
+    // Neu einreihen: zuletzt benutzt steht hinten.
+    _quickAccessCache.remove(key);
+    _cacheZeichen -= _cacheGroesse.remove(key) ?? 0;
+    _geloescht.remove(key);
+    final gesammelt = boxCollection._schreibtGesammelt;
+    if (geloescht && !gesammelt) return; // steht schon so in der Datenbank
+    // Der Schlüssel zählt mit: auch ein leerer Eintrag („gibt es nicht“)
+    // kostet Platz, und ihre Zahl bliebe sonst ohne Grenze.
+    groesse += key.length;
+    _quickAccessCache[key] = value;
+    _cacheGroesse[key] = groesse;
+    _cacheZeichen += groesse;
+    if (geloescht) _geloescht.add(key);
+    if (gesammelt) {
+      boxCollection._zuBegrenzen.add(this);
+    } else {
+      _verdraengen();
+    }
+  }
+
+  /// Treffer zählt als Benutzung.
+  V? _treffer(String key) {
+    final value = _quickAccessCache[key];
+    if (_cacheGrenzeZeichen != null && !_geloescht.contains(key)) {
+      _quickAccessCache.remove(key);
+      _quickAccessCache[key] = value;
+    }
+    return value;
+  }
+
+  void _nachTransaktion() {
+    for (final key in _geloescht) {
+      _quickAccessCache.remove(key);
+      _cacheZeichen -= _cacheGroesse.remove(key) ?? 0;
+    }
+    _geloescht.clear();
+    _verdraengen();
+  }
+
+  void _verdraengen() {
+    final grenze = _cacheGrenzeZeichen;
+    if (grenze == null || _cacheZeichen <= grenze) return;
+    final weg = <String>[];
+    var frei = 0;
+    for (final key in _quickAccessCache.keys) {
+      if (_cacheZeichen - frei <= grenze) break;
+      weg.add(key);
+      frei += _cacheGroesse[key] ?? 0;
+    }
+    for (final key in weg) {
+      _quickAccessCache.remove(key);
+      _cacheZeichen -= _cacheGroesse.remove(key) ?? 0;
+    }
+  }
 
   static const Set<Type> allowedValueTypes = {
     List<dynamic>,
@@ -277,7 +392,7 @@ class Box<V> {
   }
 
   Future<V?> get(String key, [Transaction? txn]) async {
-    if (_quickAccessCache.containsKey(key)) return _quickAccessCache[key];
+    if (_quickAccessCache.containsKey(key)) return _treffer(key);
 
     final executor = txn ?? await boxCollection._bereit;
 
@@ -288,14 +403,19 @@ class Box<V> {
       whereArgs: [key],
     );
 
-    final value = result.isEmpty ? null : _fromString(result.single['v']);
-    _quickAccessCache[key] = value;
+    // Während der Abfrage geschrieben oder gelöscht: das gilt, nicht die
+    // (ältere) Zeile aus der Datenbank.
+    if (_quickAccessCache.containsKey(key)) return _treffer(key);
+
+    final roh = result.isEmpty ? null : result.single['v'];
+    final value = _fromString(roh);
+    _merken(key, value, roh is String ? roh.length : 0);
     return value;
   }
 
   Future<List<V?>> getAll(List<String> keys, [Transaction? txn]) async {
     if (!keys.any((key) => !_quickAccessCache.containsKey(key))) {
-      return keys.map((key) => _quickAccessCache[key]).toList();
+      return keys.map(_treffer).toList();
     }
 
     // The SQL operation might fail with more than 1000 keys. We define some
@@ -318,16 +438,30 @@ class Box<V> {
       where: 'k IN (${keys.map((_) => '?').join(',')})',
       whereArgs: keys,
     );
-    final resultMap = Map<String, V?>.fromEntries(
-      result.map((row) => MapEntry(row['k'] as String, _fromString(row['v']))),
-    );
+    final resultMap = <String, V?>{};
+    for (final row in result) {
+      final key = row['k'] as String;
+      // Während der Abfrage geschrieben oder gelöscht: das gilt.
+      if (_quickAccessCache.containsKey(key)) {
+        resultMap[key] = _quickAccessCache[key];
+        continue;
+      }
+      final roh = row['v'];
+      final value = _fromString(roh);
+      resultMap[key] = value;
+      _merken(key, value, roh is String ? roh.length : 0);
+    }
 
     // We want to make sure that they values are returnd in the exact same
     // order than the given keys. That's why we do this instead of just return
     // `resultMap.values`.
-    list.addAll(keys.map((key) => resultMap[key]));
-
-    _quickAccessCache.addAll(resultMap);
+    list.addAll(
+      keys.map(
+        (key) => resultMap.containsKey(key)
+            ? resultMap[key]
+            : _quickAccessCache[key],
+      ),
+    );
 
     return list;
   }
@@ -335,7 +469,8 @@ class Box<V> {
   Future<void> put(String key, V val) async {
     final txn = boxCollection._activeBatch;
 
-    final params = {'k': key, 'v': _toString(val)};
+    final text = _toString(val);
+    final params = {'k': key, 'v': text};
     if (txn == null) {
       await (await boxCollection._bereit).insert(
         name,
@@ -346,7 +481,7 @@ class Box<V> {
       txn.insert(name, params, conflictAlgorithm: ConflictAlgorithm.replace);
     }
 
-    _quickAccessCache[key] = val;
+    _merken(key, val, text?.length ?? 0);
     _quickAccessCachedKeys?.add(key);
     return;
   }
@@ -362,7 +497,7 @@ class Box<V> {
 
     // Set to null instead remove() so that inside of transactions null is
     // returned.
-    _quickAccessCache[key] = null;
+    _merken(key, null, 0, geloescht: true);
     _quickAccessCachedKeys?.remove(key);
     return;
   }
@@ -382,7 +517,7 @@ class Box<V> {
     }
 
     for (final key in keys) {
-      _quickAccessCache[key] = null;
+      _merken(key, null, 0, geloescht: true);
       _quickAccessCachedKeys?.removeAll(keys);
     }
     return;
@@ -391,6 +526,9 @@ class Box<V> {
   void clearQuickAccessCache() {
     _quickAccessCache.clear();
     _quickAccessCachedKeys = null;
+    _cacheGroesse.clear();
+    _geloescht.clear();
+    _cacheZeichen = 0;
   }
 
   Future<void> clear([Batch? txn]) async {
