@@ -52,35 +52,17 @@ Future<GestreamterUploadErgebnis> gestreamtHochladen(
   final ordner = await Directory.systemTemp.createTemp('ae-upload-');
   final ziel = File('${ordner.path}${Platform.pathSeparator}crypt');
   try {
-    final strom = StromVerschluesselung();
-    final senke = ziel.openWrite();
-    try {
-      await senke.addStream(
-        strom.verschluesseln(_abbrechbar(oeffnen(), abgebrochen)),
-      );
-      await senke.flush();
-    } catch (e) {
-      // Ein Fehler im Strom schliesst die Senke bereits mit Fehler; das
-      // zweite close() darf den ersten Grund nicht verdecken.
-      try {
-        await senke.close();
-      } catch (_) {}
-      rethrow;
-    }
-    await senke.close();
-    final meta = strom.meta;
-    final chiffratLaenge = await ziel.length();
-    // Das Chiffrat ist genauso lang wie der Klartext (CTR-Modus) — eine
-    // Abweichung hiesse: Schreiben unvollstaendig, nicht hochladen.
-    if (chiffratLaenge != laenge) {
-      throw StateError(
-        'Chiffrat $chiffratLaenge Byte, Klartext $laenge Byte — Verschluesselung unvollstaendig',
-      );
-    }
+    final meta = await uploadDateiSchreiben(
+      ziel.path,
+      oeffnen: oeffnen,
+      laenge: laenge,
+      verschluesseln: true,
+      abgebrochen: abgebrochen,
+    );
     final mxc = await hochladenIo(
       api,
       oeffnen: ziel.openRead,
-      laenge: chiffratLaenge,
+      laenge: laenge,
       filename: 'crypt',
       contentType: 'application/octet-stream',
       onProgress: onProgress,
@@ -95,6 +77,42 @@ Future<GestreamterUploadErgebnis> gestreamtHochladen(
       // Ein Rest im Temp-Ordner ist aergerlich, aber kein Fehler des Uploads.
     }
   }
+}
+
+/// Schreibt die Datei [oeffnen] nach [pfad], auf Wunsch verschluesselt, und
+/// liefert dann die Werte fuer den `file`-Block.
+Future<VerschluesselungsMeta?> uploadDateiSchreiben(
+  String pfad, {
+  required Stream<List<int>> Function() oeffnen,
+  required int laenge,
+  required bool verschluesseln,
+  bool Function()? abgebrochen,
+}) async {
+  final ziel = File(pfad);
+  final strom = verschluesseln ? StromVerschluesselung() : null;
+  final klartext = _abbrechbar(oeffnen(), abgebrochen);
+  final senke = ziel.openWrite();
+  try {
+    await senke.addStream(strom?.verschluesseln(klartext) ?? klartext);
+    await senke.flush();
+  } catch (e) {
+    // Ein Fehler im Strom schliesst die Senke bereits mit Fehler; das
+    // zweite close() darf den ersten Grund nicht verdecken.
+    try {
+      await senke.close();
+    } catch (_) {}
+    rethrow;
+  }
+  await senke.close();
+  final geschrieben = await ziel.length();
+  // Das Chiffrat ist genauso lang wie der Klartext (CTR-Modus) — eine
+  // Abweichung hiesse: Schreiben unvollstaendig, nicht hochladen.
+  if (geschrieben != laenge) {
+    throw StateError(
+      'Chiffrat $geschrieben Byte, Klartext $laenge Byte — Verschluesselung unvollstaendig',
+    );
+  }
+  return strom?.meta;
 }
 
 /// Wartezeit fuer den Verbindungsaufbau (Kopfzeilen sind noch nicht

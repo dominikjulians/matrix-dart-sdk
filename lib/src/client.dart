@@ -114,6 +114,10 @@ class Client extends MatrixApi {
 
   final NativeImplementations nativeImplementations;
 
+  /// Upload durch das Betriebssystem (iPhone, 26.12.2026) fuer
+  /// `Room.sendFileEventStream`; `null`: die App laedt selbst hoch.
+  AussenUpload? aussenUpload;
+
   String? _syncFilterId;
 
   String? get syncFilterId => _syncFilterId;

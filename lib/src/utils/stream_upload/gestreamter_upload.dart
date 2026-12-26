@@ -83,3 +83,18 @@ Future<GestreamterUploadErgebnis> gestreamtHochladen(
   abgebrochen: abgebrochen,
   stille: stille,
 );
+
+/// Schreibt die Datei fuer einen Upload des Betriebssystems (`AussenUpload`).
+Future<VerschluesselungsMeta?> uploadDateiSchreiben(
+  String pfad, {
+  required Stream<List<int>> Function() oeffnen,
+  required int laenge,
+  required bool verschluesseln,
+  bool Function()? abgebrochen,
+}) => plattform.uploadDateiSchreiben(
+  pfad,
+  oeffnen: oeffnen,
+  laenge: laenge,
+  verschluesseln: verschluesseln,
+  abgebrochen: abgebrochen,
+);

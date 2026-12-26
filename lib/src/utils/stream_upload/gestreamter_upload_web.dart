@@ -166,3 +166,11 @@ Future<String> _xhrSenden(
   xhr.send(blob);
   return fertig.future;
 }
+
+Future<VerschluesselungsMeta?> uploadDateiSchreiben(
+  String pfad, {
+  required Stream<List<int>> Function() oeffnen,
+  required int laenge,
+  required bool verschluesseln,
+  bool Function()? abgebrochen,
+}) => throw UnsupportedError('Kein Dateisystem');

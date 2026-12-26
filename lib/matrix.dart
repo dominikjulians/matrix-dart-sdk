@@ -40,6 +40,7 @@ export 'src/utils/client_init_exception.dart';
 export 'src/utils/commands_extension.dart';
 export 'src/utils/content_scanner_config.dart';
 export 'src/utils/crypto/encrypted_file.dart';
+export 'src/utils/stream_upload/aussen_upload.dart';
 export 'src/utils/stream_upload/gestreamter_upload.dart';
 export 'src/utils/crypto/strom_verschluesselung.dart';
 export 'matrix_api_lite/generated/api.dart'

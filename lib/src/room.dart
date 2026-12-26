@@ -890,6 +890,10 @@ class Room {
     /// with a caller-supplied [txid] this lets the UI show a per-message upload
     /// progress line. The thumbnail upload is not reported (it is tiny).
     void Function(int sent, int total)? onProgress,
+
+    /// Wird nach dem Upload abgewartet, bevor das Ereignis hinausgeht (mehrere
+    /// Dateien: erst alle hochladen). Texte des Raums warten darauf nicht.
+    Future<void> Function()? vorEreignis,
   }) async {
     txid ??= client.generateUniqueTransactionId();
     await client.database.storeFile(
@@ -1192,8 +1196,14 @@ class Room {
       }
     }
 
-    _laufendeUploads.remove(txidFest);
-    if (_uploadAbgebrochen(txidFest)) return null;
+    // Die Marke bleibt, solange gewartet wird: Sonst gaelte das Ereignis nach
+    // Alter als gescheitert, und Loeschen griffe nicht mehr.
+    try {
+      await vorEreignis?.call();
+      if (_uploadAbgebrochen(txidFest)) return null;
+    } finally {
+      _laufendeUploads.remove(txidFest);
+    }
 
     // Send event
     final content = <String, dynamic>{
@@ -1292,8 +1302,22 @@ class Room {
     /// Weitere Angaben fuer `info`, etwa `w`, `h` und `duration` eines
     /// Videos — schon am Platzhalter, damit die Blase gleich richtig steht.
     Map<String, dynamic>? infoZusatz,
+
+    /// Wird nach dem Upload abgewartet, bevor das Ereignis hinausgeht (mehrere
+    /// Dateien: erst alle hochladen). Texte des Raums warten darauf nicht.
+    Future<void> Function()? vorEreignis,
   }) async {
     txid ??= client.generateUniqueTransactionId();
+    if (_laufendeUploads.containsKey(txid)) {
+      Logs().i('Upload zu $txid laeuft schon - kein zweiter');
+      return null;
+    }
+    // Antwort und Bearbeitung sendet die App nie ueber diesen Weg; ihr Bezug
+    // stuende nach einem Neustart nicht mehr im Auftrag.
+    final aussen = inReplyTo == null && editEventId == null
+        ? client.aussenUpload
+        : null;
+    var auftrag = aussen == null ? null : await _uploadAuftrag(txid);
     final mime = mimeType ?? lookupMimeType(name) ?? 'application/octet-stream';
     final msgType = mime.startsWith('image/')
         ? MessageTypes.Image
@@ -1354,6 +1378,7 @@ class Room {
                     messageSendingStatusKey: EventStatus.sending.intValue,
                     'transaction_id': txid,
                     fileSendingStatusKey: FileSendingStatus.uploading.name,
+                    if (auftrag != null) UploadAuftrag.feld: auftrag.toJson(),
                   },
                 ),
               ],
@@ -1363,6 +1388,30 @@ class Room {
       ),
     );
     await _handleFakeSync(syncUpdate);
+
+    Future<void> auftragMerken(UploadAuftrag? neu) async {
+      // Geloescht: Der Platzhalter darf nicht wieder auftauchen.
+      if (_uploadAbgebrochen(txid!)) {
+        await _auftragErledigt(neu);
+        throw const UploadAbgebrochen();
+      }
+      auftrag = neu;
+      final unsigned = syncUpdate
+          .rooms!
+          .join!
+          .values
+          .first
+          .timeline!
+          .events!
+          .first
+          .unsigned!;
+      if (neu == null) {
+        unsigned.remove(UploadAuftrag.feld);
+      } else {
+        unsigned[UploadAuftrag.feld] = neu.toJson();
+      }
+      await _handleFakeSync(syncUpdate);
+    }
 
     Future<void> fehlerMarkieren() async {
       syncUpdate
@@ -1386,61 +1435,67 @@ class Room {
       await fehlerMarkieren();
       rethrow;
     }
-    final GestreamterUploadErgebnis ergebnis;
-    Uri? thumbnailUploadResp;
-    EncryptedFile? encryptedThumbnail;
+    final Uri mxc;
+    var vorschau = const <String, Object?>{};
+    VerschluesselungsMeta? meta;
     final txidFest = txid;
     _laufendeUploads[txidFest] = false;
     try {
-      ergebnis = await gestreamtHochladen(
-        client,
-        oeffnen: oeffnen,
-        laenge: laenge,
-        verschluesseln: verschluesseln,
-        filename: name,
-        contentType: mime,
-        onProgress: onProgress,
-        abgebrochen: () => _uploadAbgebrochen(txidFest),
-      );
-      if (thumbnail != null) {
-        MatrixFile hochzuladen = thumbnail;
-        EncryptedFile? chiffrat;
-        if (verschluesseln) {
-          chiffrat = await thumbnail.encrypt(
-            nativeImplementations: client.nativeImplementations,
+      final vomSystem = aussen == null
+          ? null
+          : await _aussenHochladen(
+              aussen,
+              txid: txidFest,
+              frueher: auftrag,
+              merken: auftragMerken,
+              name: name,
+              mime: mime,
+              laenge: laenge,
+              oeffnen: oeffnen,
+              verschluesseln: verschluesseln,
+              thumbnail: thumbnail,
+              wurzel: threadRootEventId,
+              letztes: threadLastEventId,
+              onProgress: onProgress,
+            );
+      if (vomSystem != null) {
+        mxc = vomSystem;
+        meta = auftrag!.meta;
+        vorschau = auftrag!.vorschau;
+      } else {
+        final ergebnis = await gestreamtHochladen(
+          client,
+          oeffnen: oeffnen,
+          laenge: laenge,
+          verschluesseln: verschluesseln,
+          filename: name,
+          contentType: mime,
+          onProgress: onProgress,
+          abgebrochen: () => _uploadAbgebrochen(txidFest),
+        );
+        mxc = ergebnis.mxc;
+        meta = ergebnis.verschluesselung;
+        if (thumbnail != null) {
+          vorschau = await _vorschauHochladen(
+            thumbnail,
+            txid: txidFest,
+            verschluesseln: verschluesseln,
           );
-          hochzuladen = chiffrat.toMatrixFile();
         }
-        // Das Vorschaubild darf die schon angekommene Datei nie mitreissen
-        // (sonst ginge sie noch einmal von vorn hinaus): drei Versuche,
-        // danach ohne Bild.
-        for (var nr = 1; nr <= 3 && thumbnailUploadResp == null; nr++) {
-          if (_uploadAbgebrochen(txidFest)) break;
-          try {
-            thumbnailUploadResp = await client
-                .uploadContent(
-                  hochzuladen.bytes,
-                  filename: hochzuladen.name,
-                  contentType: hochzuladen.mimeType,
-                )
-                .timeout(stilleGrenze);
-          } catch (e, s) {
-            Logs().w('Vorschaubild nicht hochgeladen (Versuch $nr)', e, s);
-            if (nr < 3) await Future<void>.delayed(const Duration(seconds: 2));
-          }
-        }
-        if (thumbnailUploadResp != null) encryptedThumbnail = chiffrat;
       }
+      await vorEreignis?.call();
       // Vor dem `finally` pruefen: Es entfernt die Abbruch-Marke. Wer ganz am
       // Ende loescht, bekam die Nachricht sonst trotzdem gesendet.
       if (_uploadAbgebrochen(txidFest)) throw const UploadAbgebrochen();
     } on UploadAbgebrochen {
       // cancelSend() hat den Platzhalter bereits entfernt — nichts markieren.
       await vorschauLoeschen();
+      await _auftragErledigt(auftrag);
       return null;
     } catch (_) {
       if (_uploadAbgebrochen(txidFest)) {
         await vorschauLoeschen();
+        await _auftragErledigt(auftrag);
         return null;
       }
       await fehlerMarkieren();
@@ -1449,51 +1504,17 @@ class Room {
       _laufendeUploads.remove(txidFest);
     }
 
-    final mitVorschau = thumbnailUploadResp != null;
-    final meta = ergebnis.verschluesselung;
     final content = <String, dynamic>{
       'msgtype': msgType,
       'body': name,
       'filename': name,
-      if (meta == null) 'url': ergebnis.mxc.toString(),
-      if (meta != null)
-        'file': {
-          'url': ergebnis.mxc.toString(),
-          'mimetype': mime,
-          'v': 'v2',
-          'key': {
-            'alg': 'A256CTR',
-            'ext': true,
-            'k': meta.k,
-            'key_ops': ['encrypt', 'decrypt'],
-            'kty': 'oct',
-          },
-          'iv': meta.iv,
-          'hashes': {'sha256': meta.sha256},
-        },
-      'info': {
-        ...info,
-        if (mitVorschau && encryptedThumbnail == null)
-          'thumbnail_url': thumbnailUploadResp.toString(),
-        if (mitVorschau && encryptedThumbnail != null)
-          'thumbnail_file': {
-            'url': thumbnailUploadResp.toString(),
-            'mimetype': thumbnail!.mimeType,
-            'v': 'v2',
-            'key': {
-              'alg': 'A256CTR',
-              'ext': true,
-              'k': encryptedThumbnail.k,
-              'key_ops': ['encrypt', 'decrypt'],
-              'kty': 'oct',
-            },
-            'iv': encryptedThumbnail.iv,
-            'hashes': {'sha256': encryptedThumbnail.sha256},
-          },
-        if (mitVorschau) 'thumbnail_info': thumbnail!.info,
-        if (mitVorschau && thumbnail!.blurhash != null)
-          'xyz.amorgan.blurhash': thumbnail.blurhash,
-      },
+      ...UploadAuftrag(
+        kennung: '',
+        laenge: laenge,
+        mime: mime,
+        meta: meta,
+      ).dateiBlock(mxc),
+      'info': {...info, ...vorschau},
       ...?extraContent,
     };
     final eventId = await sendEvent(
@@ -1504,9 +1525,327 @@ class Room {
       threadRootEventId: threadRootEventId,
       threadLastEventId: threadLastEventId,
       displayPendingEvent: displayPendingEvent,
+      unsignedZusatz: auftrag == null
+          ? null
+          : {UploadAuftrag.feld: auftrag!.toJson()},
     );
-    if (eventId != null) await vorschauLoeschen();
+    if (eventId != null) {
+      await vorschauLoeschen();
+      await _auftragErledigt(auftrag);
+    }
     return eventId;
+  }
+
+  Future<UploadAuftrag?> _uploadAuftrag(String txid) async => UploadAuftrag.aus(
+    (await client.database.getEventById(
+      txid,
+      this,
+    ))?.unsigned?[UploadAuftrag.feld],
+  );
+
+  Future<void> _auftragErledigt(UploadAuftrag? auftrag) async {
+    if (auftrag == null) return;
+    try {
+      await client.aussenUpload?.erledigt(auftrag.kennung);
+    } catch (e, s) {
+      Logs().w('Upload-Auftrag nicht abgeraeumt', e, s);
+    }
+  }
+
+  /// Laedt [thumbnail] hoch und liefert die Felder fuer `info` — leer, wenn
+  /// es nicht gelingt: Das Vorschaubild darf die Datei nie mitreissen (sonst
+  /// ginge sie noch einmal von vorn hinaus).
+  Future<Map<String, Object?>> _vorschauHochladen(
+    MatrixImageFile thumbnail, {
+    required String txid,
+    required bool verschluesseln,
+    int versuche = 3,
+  }) async {
+    MatrixFile hochzuladen = thumbnail;
+    EncryptedFile? chiffrat;
+    if (verschluesseln) {
+      chiffrat = await thumbnail.encrypt(
+        nativeImplementations: client.nativeImplementations,
+      );
+      hochzuladen = chiffrat.toMatrixFile();
+    }
+    for (var nr = 1; nr <= versuche; nr++) {
+      if (_uploadAbgebrochen(txid)) break;
+      try {
+        final adresse = await client
+            .uploadContent(
+              hochzuladen.bytes,
+              filename: hochzuladen.name,
+              contentType: hochzuladen.mimeType,
+            )
+            .timeout(stilleGrenze);
+        return {
+          if (chiffrat == null) 'thumbnail_url': adresse.toString(),
+          if (chiffrat != null)
+            'thumbnail_file': UploadAuftrag(
+              kennung: '',
+              laenge: 0,
+              mime: thumbnail.mimeType,
+              meta: VerschluesselungsMeta(
+                k: chiffrat.k,
+                iv: chiffrat.iv,
+                sha256: chiffrat.sha256,
+              ),
+            ).dateiBlock(adresse)['file'],
+          'thumbnail_info': thumbnail.info,
+          'xyz.amorgan.blurhash': ?thumbnail.blurhash,
+        };
+      } catch (e, s) {
+        Logs().w('Vorschaubild nicht hochgeladen (Versuch $nr)', e, s);
+        if (nr < versuche) {
+          await Future<void>.delayed(const Duration(seconds: 2));
+        }
+      }
+    }
+    return const {};
+  }
+
+  /// Upload durch das Betriebssystem ([AussenUpload]). Ein frueherer Auftrag
+  /// derselben Transaktion wird fortgesetzt — nach einem Neustart, einem
+  /// Netzfehler oder „Erneut senden“ geht die Datei nicht noch einmal hinaus,
+  /// wenn sie schon oben ist. `null`: Weg nicht moeglich, die App laedt selbst.
+  Future<Uri?> _aussenHochladen(
+    AussenUpload aussen, {
+    required String txid,
+    required UploadAuftrag? frueher,
+    required Future<void> Function(UploadAuftrag? auftrag) merken,
+    required String name,
+    required String mime,
+    required int laenge,
+    required Stream<List<int>> Function() oeffnen,
+    required bool verschluesseln,
+    required MatrixImageFile? thumbnail,
+    String? wurzel,
+    String? letztes,
+    void Function(int sent, int total)? onProgress,
+  }) async {
+    var auftrag = frueher;
+    if (auftrag != null &&
+        (auftrag.laenge != laenge ||
+            (auftrag.meta != null) != verschluesseln ||
+            !await aussen.bereit(auftrag.kennung, laenge))) {
+      await _auftragErledigt(auftrag);
+      auftrag = null;
+    }
+    if (auftrag == null) {
+      final zufall = Random.secure();
+      final neu = UploadAuftrag(
+        kennung: List.generate(
+          16,
+          (_) => zufall.nextInt(256).toRadixString(16).padLeft(2, '0'),
+        ).join(),
+        laenge: laenge,
+        mime: mime,
+      );
+      try {
+        final ordner = await aussen.ordner(
+          neu.kennung,
+          raum: id,
+          txid: txid,
+          nutzer: client.userID!,
+        );
+        final meta = await uploadDateiSchreiben(
+          '$ordner/${AussenUpload.dateiName}',
+          oeffnen: oeffnen,
+          laenge: laenge,
+          verschluesseln: verschluesseln,
+          abgebrochen: () => _uploadAbgebrochen(txid),
+        );
+        auftrag = UploadAuftrag(
+          kennung: neu.kennung,
+          laenge: laenge,
+          mime: mime,
+          meta: meta,
+          wurzel: wurzel,
+          letztes: letztes,
+        );
+      } on UploadAbgebrochen {
+        await _auftragErledigt(neu);
+        rethrow;
+      } catch (e, s) {
+        Logs().w('Upload durch das System nicht moeglich', e, s);
+        await _auftragErledigt(neu);
+        await merken(null);
+        return null;
+      }
+      await merken(auftrag);
+    }
+    // Vor der Datei, solange die App sicher laeuft: Nach einem Neustart
+    // laesst sich das Bild nicht mehr nachreichen.
+    if (thumbnail != null && auftrag.vorschau.isEmpty) {
+      auftrag.vorschau = await _vorschauHochladen(
+        thumbnail,
+        txid: txid,
+        verschluesseln: verschluesseln,
+        versuche: 1,
+      );
+      if (auftrag.vorschau.isNotEmpty) await merken(auftrag);
+    }
+    final Uri mxc;
+    try {
+      mxc = await _auftragHochladen(aussen, auftrag, txid, name, onProgress);
+    } on AussenUploadNichtMoeglich catch (e, s) {
+      Logs().w('Upload durch das System nicht moeglich', e, s);
+      await _auftragErledigt(auftrag);
+      await merken(null);
+      return null;
+    }
+    if (thumbnail != null && auftrag.vorschau.isEmpty) {
+      auftrag.vorschau = await _vorschauHochladen(
+        thumbnail,
+        txid: txid,
+        verschluesseln: verschluesseln,
+      );
+      if (auftrag.vorschau.isNotEmpty) await merken(auftrag);
+    }
+    return mxc;
+  }
+
+  Future<Uri> _auftragHochladen(
+    AussenUpload aussen,
+    UploadAuftrag auftrag,
+    String txid,
+    String name,
+    void Function(int sent, int total)? onProgress,
+  ) async {
+    Future<Uri> versuch() => aussen.hochladen(
+      auftrag.kennung,
+      ziel: client.resolveApiUri(
+        Uri(
+          path: '_matrix/media/v3/upload',
+          queryParameters: {'filename': auftrag.meta == null ? name : 'crypt'},
+        ),
+      ),
+      bearer: client.bearerToken!,
+      contentType: auftrag.meta == null
+          ? auftrag.mime
+          : 'application/octet-stream',
+      laenge: auftrag.laenge,
+      onProgress: onProgress,
+      abgebrochen: () => _uploadAbgebrochen(txid),
+    );
+    await client.ensureNotSoftLoggedOut();
+    final zeichen = client.bearerToken;
+    try {
+      return await versuch();
+    } on MatrixException catch (e) {
+      // Der Upload lief laenger, als das Zugriffszeichen galt.
+      if (e.error != MatrixError.M_UNKNOWN_TOKEN) rethrow;
+      if (client.bearerToken == zeichen) {
+        await client.ensureNotSoftLoggedOut(const Duration(days: 3650));
+      }
+      if (client.bearerToken == zeichen) rethrow;
+      return versuch();
+    }
+  }
+
+  /// Setzt den Upload zu [txid] nach einem Neustart fort und sendet das
+  /// Ereignis unter derselben Transaktions-ID. `null`: nichts zu tun (schon
+  /// gesendet, geloescht, laeuft bereits) oder nicht gesendet. Bei einem
+  /// Fehler ist die Blase rot, und der Fehler kommt als Ausnahme.
+  Future<String?> uploadFortsetzen(
+    String txid, {
+    void Function(int sent, int total)? onProgress,
+  }) async {
+    final aussen = client.aussenUpload;
+    if (aussen == null ||
+        _laufendeUploads.containsKey(txid) ||
+        sendingQueueEventsByTxId.contains(txid)) {
+      return null;
+    }
+    _laufendeUploads[txid] = false;
+    try {
+      final ereignis = await client.database.getEventById(txid, this);
+      final auftrag = UploadAuftrag.aus(
+        ereignis?.unsigned?[UploadAuftrag.feld],
+      );
+      if (ereignis == null || ereignis.status.isSent || auftrag == null) {
+        return null;
+      }
+      Future<void> stand(EventStatus status) => _handleFakeSync(
+        SyncUpdate(
+          nextBatch: '',
+          rooms: RoomsUpdate(
+            join: {
+              id: JoinedRoomUpdate(
+                timeline: TimelineUpdate(
+                  events: [
+                    MatrixEvent(
+                      content: ereignis.content,
+                      type: ereignis.type,
+                      eventId: txid,
+                      senderId: ereignis.senderId,
+                      originServerTs: ereignis.originServerTs,
+                      unsigned: {
+                        ...?ereignis.unsigned,
+                        messageSendingStatusKey: status.intValue,
+                        'transaction_id': txid,
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            },
+          ),
+        ),
+      );
+      final inhalt = ereignis.content.copy();
+      final datei = inhalt['file'];
+      final hatAdresse =
+          inhalt['url'] is String || datei is Map && datei['url'] is String;
+      if (!hatAdresse) {
+        await stand(EventStatus.sending);
+        try {
+          if (encrypted && auftrag.meta == null) {
+            throw VerschluesselungNichtBereit(id);
+          }
+          if (!await aussen.bereit(auftrag.kennung, auftrag.laenge)) {
+            throw StateError('Datei des Upload-Auftrags fehlt');
+          }
+          final mxc = await _auftragHochladen(
+            aussen,
+            auftrag,
+            txid,
+            inhalt.tryGet<String>('filename') ?? 'datei',
+            onProgress,
+          );
+          if (_uploadAbgebrochen(txid)) throw const UploadAbgebrochen();
+          final info = inhalt['info'];
+          inhalt
+            ..addAll(auftrag.dateiBlock(mxc))
+            ..['info'] = {if (info is Map) ...info, ...auftrag.vorschau};
+        } catch (_) {
+          if (_uploadAbgebrochen(txid)) {
+            await _auftragErledigt(auftrag);
+            return null;
+          }
+          await stand(EventStatus.error);
+          rethrow;
+        }
+      }
+      final eventId = await sendEvent(
+        inhalt,
+        txid: txid,
+        // Beim zweiten Mal steht der Bezug schon im Inhalt.
+        threadRootEventId: hatAdresse ? null : auftrag.wurzel,
+        threadLastEventId: hatAdresse ? null : auftrag.letztes,
+        unsignedZusatz: {UploadAuftrag.feld: auftrag.toJson()},
+      );
+      if (eventId != null) {
+        await _auftragErledigt(auftrag);
+        await client.database.deleteFile(
+          Uri(scheme: 'cache', host: 'thumbnail', path: txid),
+        );
+      }
+      return eventId;
+    } finally {
+      _laufendeUploads.remove(txid);
+    }
   }
 
   /// Calculates how secure the communication is. When all devices are blocked or
@@ -1607,6 +1946,9 @@ class Room {
     /// the sync event. Using this can display a different sort order of events
     /// as the sync event does replace but not relocate the pending event.
     bool displayPendingEvent = true,
+
+    /// Weitere Felder fuer `unsigned` des eigenen Platzhalters.
+    Map<String, Object?>? unsignedZusatz,
   }) async {
     // Create new transaction id
     final String messageID;
@@ -1694,6 +2036,7 @@ class Room {
                   senderId: client.userID!,
                   originServerTs: sentDate,
                   unsigned: {
+                    ...?unsignedZusatz,
                     messageSendingStatusKey: EventStatus.sending.intValue,
                     'transaction_id': messageID,
                   },
@@ -1775,7 +2118,11 @@ class Room {
             .first
             .unsigned![messageSendingStatusKey] =
         EventStatus.sent.intValue;
-    syncUpdate.rooms!.join!.values.first.timeline!.events!.first.eventId = res;
+    syncUpdate.rooms!.join!.values.first.timeline!.events!.first
+      ..eventId = res
+      ..unsigned!.removeWhere(
+        (k, _) => unsignedZusatz?.containsKey(k) ?? false,
+      );
     if (displayPendingEvent) await _handleFakeSync(syncUpdate);
     completer.complete();
     sendingQueue.remove(completer);

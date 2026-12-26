@@ -397,6 +397,22 @@ class Event extends MatrixEvent {
     final tx = transactionId;
     if (tx != null && tx != eventId) room.uploadAbbrechen(tx);
 
+    // Der Upload des Betriebssystems laeuft auch ohne die App weiter.
+    final aussen = room.client.aussenUpload;
+    if (aussen != null) {
+      try {
+        final auftrag = UploadAuftrag.aus(
+          (await room.client.database.getEventById(
+            tx ?? eventId,
+            room,
+          ))?.unsigned?[UploadAuftrag.feld],
+        );
+        if (auftrag != null) await aussen.erledigt(auftrag.kennung);
+      } catch (e, s) {
+        Logs().w('Upload-Auftrag nicht abgeraeumt', e, s);
+      }
+    }
+
     await room.client.database.removeEvent(eventId, room.id);
 
     if (room.lastEvent != null && room.lastEvent!.eventId == eventId) {
