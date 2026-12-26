@@ -74,6 +74,28 @@ class _System implements AussenUpload {
   }
 }
 
+/// Haelt beim Vorschaubild an.
+class _LangsamesBild extends MatrixImageFile {
+  _LangsamesBild(this.begonnen, this.weiter)
+    : super(bytes: Uint8List.fromList([1, 2, 3]), name: 'file.jpeg');
+  final Completer<void> begonnen;
+  final Completer<void> weiter;
+
+  @override
+  Future<MatrixImageFile?> generateThumbnail({
+    int dimension = Client.defaultThumbnailSize,
+    Future<MatrixImageFileResizedResponse?> Function(
+      MatrixImageFileResizeArguments,
+    )?
+    customImageResizer,
+    NativeImplementations nativeImplementations = NativeImplementations.dummy,
+  }) async {
+    begonnen.complete();
+    await weiter.future;
+    return null;
+  }
+}
+
 void main() {
   late Client client;
   late Room raum;
@@ -245,6 +267,50 @@ void main() {
     system.halt!.complete();
     expect(await erster, isNotNull);
     expect(sendungen('h1'), hasLength(1));
+  });
+
+  test('Bild geloescht, waehrend das Vorschaubild entsteht: nichts geladen, '
+      'nichts gesendet, bleibt weg', () async {
+    final begonnen = Completer<void>();
+    final weiter = Completer<void>();
+    final lauf = raum.sendFileEvent(
+      _LangsamesBild(begonnen, weiter),
+      txid: 'i1',
+    );
+    await begonnen.future;
+    await (await client.database.getEventById('i1', raum))!.cancelSend();
+    weiter.complete();
+    expect(await lauf, isNull);
+    expect(sendungen('i1'), isEmpty);
+    expect(
+      FakeMatrixApi.calledEndpoints.keys.where((k) => k.contains('/upload')),
+      isEmpty,
+    );
+    expect(await client.database.getEventById('i1', raum), isNull);
+    expect(raum.uploadLaeuft('i1'), isFalse);
+  });
+
+  test('Bild ohne Loeschen: geht wie bisher hinaus', () async {
+    final lauf = raum.sendFileEvent(
+      _LangsamesBild(Completer(), Completer()..complete()),
+      txid: 'i2',
+    );
+    expect(await lauf, isNotNull);
+    expect(sendungen('i2'), hasLength(1));
+    expect(raum.uploadLaeuft('i2'), isFalse);
+  });
+
+  test('Strom-Weg: geloescht, sobald der Platzhalter erscheint', () async {
+    var getroffen = false;
+    final abo = client.onTimelineEvent.stream
+        .where((e) => e.eventId == 'k1')
+        .listen((_) => getroffen |= raum.uploadAbbrechen('k1'));
+    expect(await senden('k1'), isNull);
+    await abo.cancel();
+    expect(getroffen, isTrue);
+    expect(sendungen('k1'), isEmpty);
+    expect(system.gestartet, isEmpty);
+    expect(raum.uploadLaeuft('k1'), isFalse);
   });
 
   test('UploadAuftrag: hin und zurueck, Unvollstaendiges ist keiner', () {

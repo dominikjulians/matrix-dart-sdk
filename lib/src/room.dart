@@ -946,181 +946,211 @@ class Room {
         },
       ),
     );
-    await _handleFakeSync(syncUpdate);
+    // Die Abbruch-Marke steht ab dem Platzhalter, nicht erst ab dem Upload:
+    // Wer waehrend Vorschaubild, Serverabfrage oder Verschluesselung loescht,
+    // bekam die Nachricht sonst zurueck — und sie ging hinaus (26.12.2026).
+    final txidFest = txid;
+    _laufendeUploads[txidFest] = false;
+    Future<void> stand() async {
+      if (_uploadAbgebrochen(txidFest)) throw const UploadAbgebrochen();
+      await _handleFakeSync(syncUpdate);
+    }
 
     MatrixFile uploadFile = file; // ignore: omit_local_variable_types
-    // computing the thumbnail in case we can
-    if (file is MatrixImageFile &&
-        (thumbnail == null || shrinkImageMaxDimension != null)) {
-      syncUpdate
-              .rooms!
-              .join!
-              .values
-              .first
-              .timeline!
-              .events!
-              .first
-              .unsigned![fileSendingStatusKey] =
-          FileSendingStatus.generatingThumbnail.name;
-      try {
-        thumbnail ??= await file.generateThumbnail(
-          nativeImplementations: client.nativeImplementations,
-          customImageResizer: client.customImageResizer,
-        );
-        if (shrinkImageMaxDimension != null) {
-          file = await MatrixImageFile.shrink(
-            bytes: file.bytes,
-            name: file.name,
-            maxDimension: shrinkImageMaxDimension,
-            customImageResizer: client.customImageResizer,
-            nativeImplementations: client.nativeImplementations,
-          );
-        }
-
-        if (thumbnail != null && file.size < thumbnail.size) {
-          thumbnail = null; // in this case, the thumbnail is not usefull
-        }
-      } catch (e, s) {
-        Logs().e('Unable to shrink image before sending!', e, s);
-      }
-    }
-
-    final customVideoThumbnailGenerator = client.customVideoThumbnailGenerator;
-    if (file is MatrixVideoFile &&
-        thumbnail == null &&
-        customVideoThumbnailGenerator != null) {
-      syncUpdate
-              .rooms!
-              .join!
-              .values
-              .first
-              .timeline!
-              .events!
-              .first
-              .unsigned![fileSendingStatusKey] =
-          FileSendingStatus.generatingThumbnail.name;
-      try {
-        final videoThumbnail = await customVideoThumbnailGenerator(
-          MatrixVideoThumbnailArguments(
-            bytes: file.bytes,
-            fileName: file.name,
-            mimeType: file.mimeType,
-          ),
-        );
-        if (videoThumbnail != null) {
-          final thumbnailMimeType = videoThumbnail.mimeType;
-          thumbnail = MatrixImageFile(
-            bytes: videoThumbnail.bytes,
-            name:
-                '${file.name}.thumbnail.${extensionFromMime(thumbnailMimeType ?? '') ?? 'jpg'}',
-            mimeType: thumbnailMimeType,
-            width: videoThumbnail.width,
-            height: videoThumbnail.height,
-            blurhash: videoThumbnail.blurhash,
-          );
-          await client.database.storeFile(
-            Uri(scheme: 'cache', host: 'thumbnail', path: txid),
-            thumbnail.bytes,
-            DateTime.now().millisecondsSinceEpoch,
-          );
-          file = MatrixVideoFile(
-            bytes: file.bytes,
-            name: file.name,
-            mimeType: file.mimeType,
-            width: file.width ?? videoThumbnail.originalWidth,
-            height: file.height ?? videoThumbnail.originalHeight,
-            duration: file.duration ?? videoThumbnail.duration,
-          );
-          syncUpdate
-              .rooms!
-              .join!
-              .values
-              .first
-              .timeline!
-              .events!
-              .first
-              .content['info'] = {
-            ...file.info,
-            'thumbnail_info': thumbnail.info,
-          };
-        }
-      } catch (e, s) {
-        Logs().e('Unable to generate video thumbnail before sending!', e, s);
-      }
-    }
-
-    // Check media config of the server before sending the file. Stop if the
-    // Media config is unreachable or the file is bigger than the given maxsize.
-    try {
-      final mediaConfig = await client.getConfig();
-      final maxMediaSize = mediaConfig.mUploadSize;
-      if (maxMediaSize != null && maxMediaSize < file.bytes.lengthInBytes) {
-        throw FileTooBigMatrixException(file.bytes.lengthInBytes, maxMediaSize);
-      }
-    } catch (e) {
-      Logs().d('Config error while sending file', e);
-      syncUpdate
-              .rooms!
-              .join!
-              .values
-              .first
-              .timeline!
-              .events!
-              .first
-              .unsigned![messageSendingStatusKey] =
-          EventStatus.error.intValue;
-      await _handleFakeSync(syncUpdate);
-      rethrow;
-    }
-
-    // Nie still unverschlüsselt in einen verschlüsselten Raum (03.12.2026).
-    final bool dateiVerschluesseln;
-    try {
-      dateiVerschluesseln = await dateiVerschluesselungErzwingen();
-    } catch (_) {
-      syncUpdate
-              .rooms!
-              .join!
-              .values
-              .first
-              .timeline!
-              .events!
-              .first
-              .unsigned![messageSendingStatusKey] =
-          EventStatus.error.intValue;
-      await _handleFakeSync(syncUpdate);
-      rethrow;
-    }
-
-    MatrixFile? uploadThumbnail =
-        thumbnail; // ignore: omit_local_variable_types
+    MatrixFile? uploadThumbnail; // ignore: omit_local_variable_types
     EncryptedFile? encryptedFile;
     EncryptedFile? encryptedThumbnail;
-    if (dateiVerschluesseln) {
-      syncUpdate
-              .rooms!
-              .join!
-              .values
-              .first
-              .timeline!
-              .events!
-              .first
-              .unsigned![fileSendingStatusKey] =
-          FileSendingStatus.encrypting.name;
-      await _handleFakeSync(syncUpdate);
-      // Encrypt in a background isolate (via nativeImplementations) so large
-      // files do not freeze the UI.
-      encryptedFile = await file.encrypt(
-        nativeImplementations: client.nativeImplementations,
-      );
-      uploadFile = encryptedFile.toMatrixFile();
+    try {
+      await stand();
 
-      if (thumbnail != null) {
-        encryptedThumbnail = await thumbnail.encrypt(
+      // computing the thumbnail in case we can
+      if (file is MatrixImageFile &&
+          (thumbnail == null || shrinkImageMaxDimension != null)) {
+        syncUpdate
+                .rooms!
+                .join!
+                .values
+                .first
+                .timeline!
+                .events!
+                .first
+                .unsigned![fileSendingStatusKey] =
+            FileSendingStatus.generatingThumbnail.name;
+        try {
+          thumbnail ??= await file.generateThumbnail(
+            nativeImplementations: client.nativeImplementations,
+            customImageResizer: client.customImageResizer,
+          );
+          if (shrinkImageMaxDimension != null) {
+            file = await MatrixImageFile.shrink(
+              bytes: file.bytes,
+              name: file.name,
+              maxDimension: shrinkImageMaxDimension,
+              customImageResizer: client.customImageResizer,
+              nativeImplementations: client.nativeImplementations,
+            );
+          }
+
+          if (thumbnail != null && file.size < thumbnail.size) {
+            thumbnail = null; // in this case, the thumbnail is not usefull
+          }
+        } catch (e, s) {
+          Logs().e('Unable to shrink image before sending!', e, s);
+        }
+      }
+
+      final customVideoThumbnailGenerator =
+          client.customVideoThumbnailGenerator;
+      if (file is MatrixVideoFile &&
+          thumbnail == null &&
+          customVideoThumbnailGenerator != null) {
+        syncUpdate
+                .rooms!
+                .join!
+                .values
+                .first
+                .timeline!
+                .events!
+                .first
+                .unsigned![fileSendingStatusKey] =
+            FileSendingStatus.generatingThumbnail.name;
+        try {
+          final videoThumbnail = await customVideoThumbnailGenerator(
+            MatrixVideoThumbnailArguments(
+              bytes: file.bytes,
+              fileName: file.name,
+              mimeType: file.mimeType,
+            ),
+          );
+          if (videoThumbnail != null) {
+            final thumbnailMimeType = videoThumbnail.mimeType;
+            thumbnail = MatrixImageFile(
+              bytes: videoThumbnail.bytes,
+              name:
+                  '${file.name}.thumbnail.${extensionFromMime(thumbnailMimeType ?? '') ?? 'jpg'}',
+              mimeType: thumbnailMimeType,
+              width: videoThumbnail.width,
+              height: videoThumbnail.height,
+              blurhash: videoThumbnail.blurhash,
+            );
+            await client.database.storeFile(
+              Uri(scheme: 'cache', host: 'thumbnail', path: txid),
+              thumbnail.bytes,
+              DateTime.now().millisecondsSinceEpoch,
+            );
+            file = MatrixVideoFile(
+              bytes: file.bytes,
+              name: file.name,
+              mimeType: file.mimeType,
+              width: file.width ?? videoThumbnail.originalWidth,
+              height: file.height ?? videoThumbnail.originalHeight,
+              duration: file.duration ?? videoThumbnail.duration,
+            );
+            syncUpdate
+                .rooms!
+                .join!
+                .values
+                .first
+                .timeline!
+                .events!
+                .first
+                .content['info'] = {
+              ...file.info,
+              'thumbnail_info': thumbnail.info,
+            };
+          }
+        } catch (e, s) {
+          Logs().e('Unable to generate video thumbnail before sending!', e, s);
+        }
+      }
+
+      // Check media config of the server before sending the file. Stop if the
+      // Media config is unreachable or the file is bigger than the given maxsize.
+      try {
+        final mediaConfig = await client.getConfig();
+        final maxMediaSize = mediaConfig.mUploadSize;
+        if (maxMediaSize != null && maxMediaSize < file.bytes.lengthInBytes) {
+          throw FileTooBigMatrixException(
+            file.bytes.lengthInBytes,
+            maxMediaSize,
+          );
+        }
+      } catch (e) {
+        Logs().d('Config error while sending file', e);
+        syncUpdate
+                .rooms!
+                .join!
+                .values
+                .first
+                .timeline!
+                .events!
+                .first
+                .unsigned![messageSendingStatusKey] =
+            EventStatus.error.intValue;
+        await stand();
+        rethrow;
+      }
+
+      // Nie still unverschlüsselt in einen verschlüsselten Raum (03.12.2026).
+      final bool dateiVerschluesseln;
+      try {
+        dateiVerschluesseln = await dateiVerschluesselungErzwingen();
+      } catch (_) {
+        syncUpdate
+                .rooms!
+                .join!
+                .values
+                .first
+                .timeline!
+                .events!
+                .first
+                .unsigned![messageSendingStatusKey] =
+            EventStatus.error.intValue;
+        await stand();
+        rethrow;
+      }
+
+      uploadFile = file;
+      uploadThumbnail = thumbnail;
+      if (dateiVerschluesseln) {
+        syncUpdate
+                .rooms!
+                .join!
+                .values
+                .first
+                .timeline!
+                .events!
+                .first
+                .unsigned![fileSendingStatusKey] =
+            FileSendingStatus.encrypting.name;
+        await stand();
+        // Encrypt in a background isolate (via nativeImplementations) so large
+        // files do not freeze the UI.
+        encryptedFile = await file.encrypt(
           nativeImplementations: client.nativeImplementations,
         );
-        uploadThumbnail = encryptedThumbnail.toMatrixFile();
+        uploadFile = encryptedFile.toMatrixFile();
+
+        if (thumbnail != null) {
+          encryptedThumbnail = await thumbnail.encrypt(
+            nativeImplementations: client.nativeImplementations,
+          );
+          uploadThumbnail = encryptedThumbnail.toMatrixFile();
+        }
       }
+      if (_uploadAbgebrochen(txidFest)) throw const UploadAbgebrochen();
+    } on UploadAbgebrochen {
+      // cancelSend() hat den Platzhalter schon entfernt.
+      _laufendeUploads.remove(txidFest);
+      for (final art in const ['file', 'thumbnail']) {
+        await client.database.deleteFile(
+          Uri(scheme: 'cache', host: art, path: txidFest),
+        );
+      }
+      return null;
+    } catch (_) {
+      _laufendeUploads.remove(txidFest);
+      rethrow;
     }
     Uri? uploadResp, thumbnailUploadResp;
 
@@ -1136,8 +1166,6 @@ class Room {
             .first
             .unsigned![fileSendingStatusKey] =
         FileSendingStatus.uploading.name;
-    _laufendeUploads[txid] = false;
-    final txidFest = txid;
     while (uploadResp == null ||
         (uploadThumbnail != null && thumbnailUploadResp == null)) {
       try {
@@ -1387,7 +1415,7 @@ class Room {
         },
       ),
     );
-    await _handleFakeSync(syncUpdate);
+    final txidFest = txid;
 
     Future<void> auftragMerken(UploadAuftrag? neu) async {
       // Geloescht: Der Platzhalter darf nicht wieder auftauchen.
@@ -1428,19 +1456,24 @@ class Room {
     }
 
     // Nie still unverschlüsselt in einen verschlüsselten Raum (03.12.2026).
+    // Die Abbruch-Marke steht vor dem Platzhalter (wie in [sendFileEvent]).
     final bool verschluesseln;
+    _laufendeUploads[txidFest] = false;
     try {
+      await _handleFakeSync(syncUpdate);
       verschluesseln = await dateiVerschluesselungErzwingen();
     } catch (_) {
+      final geloescht = _uploadAbgebrochen(txidFest);
+      _laufendeUploads.remove(txidFest);
+      if (geloescht) return null;
       await fehlerMarkieren();
       rethrow;
     }
     final Uri mxc;
     var vorschau = const <String, Object?>{};
     VerschluesselungsMeta? meta;
-    final txidFest = txid;
-    _laufendeUploads[txidFest] = false;
     try {
+      if (_uploadAbgebrochen(txidFest)) throw const UploadAbgebrochen();
       final vomSystem = aussen == null
           ? null
           : await _aussenHochladen(
