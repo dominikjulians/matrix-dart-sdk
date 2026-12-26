@@ -80,6 +80,10 @@ class Room {
 
   bool _uploadAbgebrochen(String txid) => _laufendeUploads[txid] == true;
 
+  /// Laeuft zu [txid] gerade ein Datei-Upload? `Event` markiert ein solches
+  /// Ereignis nicht nach Alter als gescheitert (26.12.2026).
+  bool uploadLaeuft(String? txid) => _laufendeUploads.containsKey(txid);
+
   /// List of transaction IDs of events that are currently queued to be sent
   final sendingQueueEventsByTxId = <String>[];
 

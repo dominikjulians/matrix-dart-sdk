@@ -124,6 +124,9 @@ class Event extends MatrixEvent {
       room.lastEvent?.eventId != null &&
           // If the event is in the sending queue, then we don't mess with it.
           !room.sendingQueueEventsByTxId.contains(transactionId) &&
+          // Ein grosser Upload darf laenger dauern als der Timeout: Beim
+          // erneuten Oeffnen des Chats wurde er sonst rot, obwohl er lief.
+          !room.uploadLaeuft(transactionId) &&
           // Else, if the event is older than the timeout, then we mark it as failed.
           age > room.client.sendTimelineEventTimeout.inMilliseconds) {
         // Update this event in database and open timelines
