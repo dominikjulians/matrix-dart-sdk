@@ -30,7 +30,20 @@ export '../crypto/strom_verschluesselung.dart' show VerschluesselungsMeta;
 
 /// Stille-Grenze des Dateiwegs: Laeuft so lange kein Byte hinaus, gilt die
 /// Leitung als eingeschlafen ([UploadStille]). Bewusst KEINE Gesamtgrenze.
-const Duration stilleGrenze = Duration(seconds: 120);
+/// Bis 26.12.2026 120 s — der Balken stand dabei zwei Minuten je Versuch
+/// (gemessen 120,4 s). Ein Teilstueck hat 64 KiB: 30 s reichen bis rund
+/// 2 KiB/s hinunter.
+const Duration stilleGrenze = Duration(seconds: 30);
+
+/// Wartezeit auf die Antwort, wenn alles uebergeben ist: Der Rest steckt noch
+/// im Sendepuffer des Betriebssystems (mehrere MB), und der Server schreibt
+/// und prueft die Datei. Hier gibt es keinen messbaren Fortschritt.
+const Duration antwortGrenze = Duration(seconds: 120);
+
+/// Haben sich die Adressen des Geraets seit Beginn des Uploads geaendert
+/// (WLAN weg, Mobilfunk da), genuegt so kurze Stille: Die alte Verbindung
+/// kommt nicht zurueck. Laufen die Bytes weiter, wird nichts abgebrochen.
+const Duration stilleNachNetzwechsel = Duration(seconds: 5);
 
 /// Ergebnis: die `mxc://`-Adresse und — in verschluesselten Raeumen — die
 /// Werte fuer den `file`-Block des Ereignisses.

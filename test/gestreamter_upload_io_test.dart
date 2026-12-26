@@ -5,6 +5,8 @@ import 'dart:typed_data';
 
 import 'package:matrix/matrix.dart';
 import 'package:matrix/matrix_api_lite/generated/api.dart';
+import 'package:matrix/src/utils/stream_upload/gestreamter_upload_io.dart'
+    show hochladenIo;
 import 'package:test/test.dart';
 import 'package:vodozemac/vodozemac.dart' as vod;
 
@@ -221,6 +223,82 @@ void main() {
           ),
         ),
       );
+    });
+
+    // 26.12.2026: ein 112-MB-Video stand nach einem Abriss mit stehendem
+    // Balken im Chat (120 s je Versuch).
+    Future<(Object?, Duration)> haengend({
+      required Future<Set<String>?> Function() adressen,
+      Duration stille = const Duration(seconds: 6),
+      int laenge = 96 * 1024 * 1024,
+    }) async {
+      server.lesen = false;
+      final uhr = Stopwatch()..start();
+      Object? fehler;
+      try {
+        await hochladenIo(
+          server.api,
+          oeffnen: () => _fuellung(laenge),
+          laenge: laenge,
+          contentType: 'application/octet-stream',
+          stille: stille,
+          antwort: stille,
+          nachNetzwechsel: const Duration(seconds: 1),
+          adressen: adressen,
+        );
+      } catch (e) {
+        fehler = e;
+      }
+      return (fehler, uhr.elapsed);
+    }
+
+    test('Netzwechsel und Stille: Abbruch nach der kurzen Grenze', () async {
+      var fragen = 0;
+      final (fehler, dauer) = await haengend(
+        adressen: () async =>
+            fragen++ == 0 ? {'en0/192.0.2.7'} : {'pdp_ip0/198.51.100.4'},
+      );
+      expect(fehler, isA<UploadStille>());
+      expect(dauer, lessThan(const Duration(seconds: 5)));
+    });
+
+    test('Nur eine Adresse dazu: es gilt die gewoehnliche Grenze', () async {
+      var fragen = 0;
+      final (fehler, dauer) = await haengend(
+        adressen: () async => {
+          'pdp_ip0/198.51.100.4',
+          if (fragen++ > 0) 'en0/192.0.2.7',
+        },
+      );
+      expect(fehler, isA<UploadStille>());
+      expect(dauer, greaterThanOrEqualTo(const Duration(seconds: 6)));
+    });
+
+    test('Netzwechsel beim Warten auf die Antwort bricht frueher ab', () async {
+      var fragen = 0;
+      final (fehler, dauer) = await haengend(
+        laenge: 1000,
+        stille: const Duration(seconds: 20),
+        adressen: () async => fragen++ == 0 ? {'en0/a'} : {'pdp_ip0/b'},
+      );
+      expect(fehler, isA<UploadStille>());
+      expect(dauer, lessThan(const Duration(seconds: 10)));
+    });
+
+    test('Netzwechsel bei laufenden Bytes bricht nichts ab', () async {
+      var fragen = 0;
+      final uri = await hochladenIo(
+        server.api,
+        oeffnen: () => _fuellung(2000000).asyncMap((s) async {
+          await Future<void>.delayed(const Duration(milliseconds: 60));
+          return s;
+        }),
+        laenge: 2000000,
+        contentType: 'application/octet-stream',
+        nachNetzwechsel: const Duration(seconds: 1),
+        adressen: () async => fragen++ == 0 ? {'en0/a'} : {'pdp_ip0/b'},
+      );
+      expect(uri.toString(), 'mxc://s/abc');
     });
 
     test('UploadStille nennt Sekunden und Bytes im Text', () {

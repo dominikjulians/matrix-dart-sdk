@@ -117,6 +117,9 @@ Future<Uri> hochladenIo(
   void Function(int sent, int total)? onProgress,
   bool Function()? abgebrochen,
   Duration stille = stilleGrenze,
+  Duration antwort = antwortGrenze,
+  Duration nachNetzwechsel = stilleNachNetzwechsel,
+  Future<Set<String>?> Function() adressen = geraeteAdressen,
   HttpClient? httpClient,
 }) async {
   final ziel = api.resolveApiUri(
@@ -129,6 +132,7 @@ Future<Uri> hochladenIo(
   final eigenerClient = httpClient == null;
   try {
     if (abgebrochen?.call() == true) throw const UploadAbgebrochen();
+    final netz = _NetzWache(await adressen(), adressen, nachNetzwechsel);
     final anfrage = await client.postUrl(ziel).timeout(_verbindungsAufbau);
     anfrage.headers.set(
       HttpHeaders.authorizationHeader,
@@ -150,6 +154,7 @@ Future<Uri> hochladenIo(
           gesamt: laenge,
           abgebrochen: abgebrochen,
           stille: stille,
+          netz: netz,
         );
         gesendet += stueck.length;
         onProgress?.call(gesendet, laenge);
@@ -161,18 +166,25 @@ Future<Uri> hochladenIo(
 
     // Kopfzeilen der Antwort: Der Server hat alles, darf aber noch pruefen
     // (Hash, Speicher). Auch hier nur die Stille-Grenze.
-    final HttpClientResponse antwort;
+    final HttpClientResponse kopf;
     try {
-      antwort = await anfrage.close().timeout(stille);
-    } on TimeoutException {
-      anfrage.abort();
-      throw UploadStille(gesendet, laenge, stille);
+      kopf = await _antwortMitWache(
+        anfrage.close(),
+        gesendet: gesendet,
+        gesamt: laenge,
+        abgebrochen: abgebrochen,
+        grenze: antwort,
+        netz: netz,
+      );
+    } catch (e) {
+      anfrage.abort(e);
+      rethrow;
     }
-    final koerper = await antwort
+    final koerper = await kopf
         .transform(utf8.decoder)
         .join()
         .timeout(stille, onTimeout: () => '');
-    if (antwort.statusCode != 200) {
+    if (kopf.statusCode != 200) {
       try {
         throw MatrixException.fromJson(
           (jsonDecode(koerper) as Map).cast<String, Object?>(),
@@ -180,7 +192,7 @@ Future<Uri> hochladenIo(
       } on MatrixException {
         rethrow;
       } catch (_) {
-        throw Exception('http error response (${antwort.statusCode})');
+        throw Exception('http error response (${kopf.statusCode})');
       }
     }
     final json = jsonDecode(koerper);
@@ -201,19 +213,85 @@ Future<void> _flushMitWache(
   required int gesamt,
   required bool Function()? abgebrochen,
   required Duration stille,
+  required _NetzWache netz,
 }) async {
   final fertig = anfrage.flush();
-  final beginn = DateTime.now();
+  final uhr = Stopwatch()..start();
   while (true) {
     try {
       await fertig.timeout(_pruefTakt);
       return;
     } on TimeoutException {
       if (abgebrochen?.call() == true) throw const UploadAbgebrochen();
-      if (DateTime.now().difference(beginn) >= stille) {
-        throw UploadStille(gesendet, gesamt, stille);
-      }
+      final grenze = await netz.grenze(stille, uhr.elapsed);
+      if (uhr.elapsed >= grenze) throw UploadStille(gesendet, gesamt, grenze);
     }
+  }
+}
+
+/// Wartet auf die Kopfzeilen der Antwort; Abbruch und Netzwechsel wirken
+/// auch hier.
+Future<HttpClientResponse> _antwortMitWache(
+  Future<HttpClientResponse> antwort, {
+  required int gesendet,
+  required int gesamt,
+  required bool Function()? abgebrochen,
+  required Duration grenze,
+  required _NetzWache netz,
+}) async {
+  final uhr = Stopwatch()..start();
+  while (true) {
+    try {
+      return await antwort.timeout(_pruefTakt);
+    } on TimeoutException {
+      if (abgebrochen?.call() == true) throw const UploadAbgebrochen();
+      // Ohne messbaren Fortschritt: nach einem Netzwechsel dreimal so lange
+      // wie beim Senden, denn ueber eine noch lebende Leitung laeuft gerade
+      // vielleicht der Rest des Sendepuffers.
+      final jetzt = await netz.grenze(grenze, uhr.elapsed, faktor: 3);
+      if (uhr.elapsed >= jetzt) throw UploadStille(gesendet, gesamt, jetzt);
+    }
+  }
+}
+
+/// Die Adressen des Geraets (`Schnittstelle/Adresse`, ohne Loopback und
+/// verbindungslokale) — nur zum Vergleich im Arbeitsspeicher. `null`: nicht
+/// ermittelbar, dann gilt allein die gewoehnliche Stille-Grenze.
+Future<Set<String>?> geraeteAdressen() async {
+  try {
+    final alle = await NetworkInterface.list().timeout(_pruefTakt);
+    return {
+      for (final s in alle)
+        for (final a in s.addresses) '${s.name}/${a.address}',
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Verkuerzt die Stille-Grenze, sobald eine Adresse vom Beginn des Uploads
+/// verschwunden ist. Eine nur HINZUGEKOMMENE Adresse zaehlt nicht: Die alte
+/// Verbindung lebt dann weiter.
+class _NetzWache {
+  _NetzWache(this._anfang, this._adressen, this._kurz);
+  final Set<String>? _anfang;
+  final Future<Set<String>?> Function() _adressen;
+  final Duration _kurz;
+  bool _gewechselt = false;
+
+  Future<Duration> grenze(
+    Duration sonst,
+    Duration steht, {
+    int faktor = 1,
+  }) async {
+    final kurz = _kurz * faktor;
+    if (kurz >= sonst) return sonst;
+    // Erst fragen, wenn die Antwort etwas aendern kann.
+    if (!_gewechselt && steht >= kurz && _anfang != null) {
+      final jetzt = await _adressen();
+      _gewechselt = jetzt != null && !jetzt.containsAll(_anfang);
+    }
+    return _gewechselt ? kurz : sonst;
   }
 }
 

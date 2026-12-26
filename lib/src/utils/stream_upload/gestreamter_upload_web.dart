@@ -7,6 +7,7 @@ import 'dart:convert';
 import 'dart:js_interop';
 import 'dart:typed_data';
 
+import 'package:http/http.dart' show ClientException;
 import 'package:web/web.dart' as web;
 
 import '../../../matrix_api_lite/generated/api.dart';
@@ -106,9 +107,13 @@ Future<String> _xhrSenden(
 
   void wachen() {
     wache?.cancel();
-    wache = Timer(stille, () {
+    // Alles uebergeben: Der Server schreibt und prueft noch.
+    final grenze = zuletzt >= blob.size && stille < antwortGrenze
+        ? antwortGrenze
+        : stille;
+    wache = Timer(grenze, () {
       if (fertig.isCompleted) return;
-      fehler(UploadStille(zuletzt, blob.size, stille));
+      fehler(UploadStille(zuletzt, blob.size, grenze));
       xhr.abort();
     });
   }
@@ -148,7 +153,9 @@ Future<String> _xhrSenden(
     fehler(grund);
   }).toJS;
   xhr.onerror = ((web.Event _) {
-    fehler(Exception('Netzfehler beim Hochladen (Verbindung abgebrochen)'));
+    // Als Netzfehler erkennbar (26.12.2026): vorher eine namenlose Exception,
+    // die App versuchte es darum nie ein zweites Mal.
+    fehler(ClientException('Netzfehler beim Hochladen', ziel));
   }).toJS;
   xhr.onabort = ((web.Event _) {
     fehler(

@@ -1284,6 +1284,10 @@ class Room {
     String? threadLastEventId,
     bool displayPendingEvent = true,
     void Function(int sent, int total)? onProgress,
+
+    /// Weitere Angaben fuer `info`, etwa `w`, `h` und `duration` eines
+    /// Videos — schon am Platzhalter, damit die Blase gleich richtig steht.
+    Map<String, dynamic>? infoZusatz,
   }) async {
     txid ??= client.generateUniqueTransactionId();
     final mime = mimeType ?? lookupMimeType(name) ?? 'application/octet-stream';
@@ -1294,7 +1298,34 @@ class Room {
         : mime.startsWith('audio/')
         ? MessageTypes.Audio
         : MessageTypes.File;
-    final info = <String, dynamic>{'mimetype': mime, 'size': laenge};
+    final info = <String, dynamic>{
+      ...?infoZusatz,
+      'mimetype': mime,
+      'size': laenge,
+    };
+
+    // Vorschaubild fuer die eigene Blase, solange gesendet wird (wie
+    // [sendFileEvent]). Nach einem Fehler bleibt es fuer die rote Blase.
+    final vorschauAblage = Uri(scheme: 'cache', host: 'thumbnail', path: txid);
+    if (thumbnail != null) {
+      try {
+        await client.database.storeFile(
+          vorschauAblage,
+          thumbnail.bytes,
+          DateTime.now().millisecondsSinceEpoch,
+        );
+      } catch (e, s) {
+        Logs().w('Vorschaubild nicht abgelegt', e, s);
+      }
+    }
+    Future<void> vorschauLoeschen() async {
+      if (thumbnail == null) return;
+      try {
+        await client.database.deleteFile(vorschauAblage);
+      } catch (e, s) {
+        Logs().w('Vorschaubild nicht geloescht', e, s);
+      }
+    }
 
     final syncUpdate = SyncUpdate(
       nextBatch: '',
@@ -1369,30 +1400,52 @@ class Room {
       );
       if (thumbnail != null) {
         MatrixFile hochzuladen = thumbnail;
+        EncryptedFile? chiffrat;
         if (verschluesseln) {
-          encryptedThumbnail = await thumbnail.encrypt(
+          chiffrat = await thumbnail.encrypt(
             nativeImplementations: client.nativeImplementations,
           );
-          hochzuladen = encryptedThumbnail.toMatrixFile();
+          hochzuladen = chiffrat.toMatrixFile();
         }
-        thumbnailUploadResp = await client.uploadContent(
-          hochzuladen.bytes,
-          filename: hochzuladen.name,
-          contentType: hochzuladen.mimeType,
-        );
+        // Das Vorschaubild darf die schon angekommene Datei nie mitreissen
+        // (sonst ginge sie noch einmal von vorn hinaus): drei Versuche,
+        // danach ohne Bild.
+        for (var nr = 1; nr <= 3 && thumbnailUploadResp == null; nr++) {
+          if (_uploadAbgebrochen(txidFest)) break;
+          try {
+            thumbnailUploadResp = await client
+                .uploadContent(
+                  hochzuladen.bytes,
+                  filename: hochzuladen.name,
+                  contentType: hochzuladen.mimeType,
+                )
+                .timeout(stilleGrenze);
+          } catch (e, s) {
+            Logs().w('Vorschaubild nicht hochgeladen (Versuch $nr)', e, s);
+            if (nr < 3) await Future<void>.delayed(const Duration(seconds: 2));
+          }
+        }
+        if (thumbnailUploadResp != null) encryptedThumbnail = chiffrat;
       }
+      // Vor dem `finally` pruefen: Es entfernt die Abbruch-Marke. Wer ganz am
+      // Ende loescht, bekam die Nachricht sonst trotzdem gesendet.
+      if (_uploadAbgebrochen(txidFest)) throw const UploadAbgebrochen();
     } on UploadAbgebrochen {
       // cancelSend() hat den Platzhalter bereits entfernt — nichts markieren.
+      await vorschauLoeschen();
       return null;
     } catch (_) {
-      if (_uploadAbgebrochen(txidFest)) return null;
+      if (_uploadAbgebrochen(txidFest)) {
+        await vorschauLoeschen();
+        return null;
+      }
       await fehlerMarkieren();
       rethrow;
     } finally {
       _laufendeUploads.remove(txidFest);
     }
-    if (_uploadAbgebrochen(txidFest)) return null;
 
+    final mitVorschau = thumbnailUploadResp != null;
     final meta = ergebnis.verschluesselung;
     final content = <String, dynamic>{
       'msgtype': msgType,
@@ -1416,12 +1469,12 @@ class Room {
         },
       'info': {
         ...info,
-        if (thumbnail != null && encryptedThumbnail == null)
+        if (mitVorschau && encryptedThumbnail == null)
           'thumbnail_url': thumbnailUploadResp.toString(),
-        if (thumbnail != null && encryptedThumbnail != null)
+        if (mitVorschau && encryptedThumbnail != null)
           'thumbnail_file': {
             'url': thumbnailUploadResp.toString(),
-            'mimetype': thumbnail.mimeType,
+            'mimetype': thumbnail!.mimeType,
             'v': 'v2',
             'key': {
               'alg': 'A256CTR',
@@ -1433,13 +1486,13 @@ class Room {
             'iv': encryptedThumbnail.iv,
             'hashes': {'sha256': encryptedThumbnail.sha256},
           },
-        if (thumbnail != null) 'thumbnail_info': thumbnail.info,
-        if (thumbnail?.blurhash != null)
-          'xyz.amorgan.blurhash': thumbnail!.blurhash,
+        if (mitVorschau) 'thumbnail_info': thumbnail!.info,
+        if (mitVorschau && thumbnail!.blurhash != null)
+          'xyz.amorgan.blurhash': thumbnail.blurhash,
       },
       ...?extraContent,
     };
-    return sendEvent(
+    final eventId = await sendEvent(
       content,
       txid: txid,
       inReplyTo: inReplyTo,
@@ -1448,6 +1501,8 @@ class Room {
       threadLastEventId: threadLastEventId,
       displayPendingEvent: displayPendingEvent,
     );
+    if (eventId != null) await vorschauLoeschen();
+    return eventId;
   }
 
   /// Calculates how secure the communication is. When all devices are blocked or
