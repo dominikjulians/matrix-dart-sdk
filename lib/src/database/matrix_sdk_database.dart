@@ -903,13 +903,25 @@ class MatrixSdkDatabase extends DatabaseApi with DatabaseFileStorage {
     return 0;
   }
 
+  int _lastToDeviceQueueId = 0;
+
   @override
   Future<int> insertIntoToDeviceQueue(
     String type,
     String txnId,
     String content,
   ) async {
-    final id = DateTime.now().millisecondsSinceEpoch;
+    // The timestamp alone is not unique: two events which fail within the same
+    // millisecond would overwrite each other and the first one would be lost.
+    // The id is reserved before the first await, so that parallel calls differ.
+    var id = _lastToDeviceQueueId = max(
+      DateTime.now().millisecondsSinceEpoch,
+      _lastToDeviceQueueId + 1,
+    );
+    // After a restart with a clock set back the id could already be in use.
+    while (await _toDeviceQueueBox.get(id.toString()) != null) {
+      id = ++_lastToDeviceQueueId;
+    }
     await _toDeviceQueueBox.put(id.toString(), {
       'type': type,
       'txn_id': txnId,

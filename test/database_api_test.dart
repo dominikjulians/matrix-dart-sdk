@@ -60,6 +60,21 @@ void main() {
         final toDeviceQueue = await database.getToDeviceEventQueue();
         expect(toDeviceQueue.isEmpty, true);
       });
+      test('to device queue keeps events of the same millisecond', () async {
+        final ids = await Future.wait([
+          for (var i = 0; i < 200; i++)
+            database.insertIntoToDeviceQueue('m.test', 'txn$i', '{"n":$i}'),
+        ]);
+        expect(ids.toSet().length, 200);
+        final queue = await database.getToDeviceEventQueue();
+        expect(queue.map((event) => event.content['n']), [
+          for (var i = 0; i < 200; i++) i,
+        ]);
+        for (final id in ids) {
+          await database.deleteFromToDeviceQueue(id);
+        }
+        expect(await database.getToDeviceEventQueue(), isEmpty);
+      });
       test('storeFile and deleteFile', () async {
         await database.storeFile(
           Uri.parse('mxc://test'),
