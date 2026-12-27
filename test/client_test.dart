@@ -1311,6 +1311,44 @@ void main() {
 
       await client.dispose(closeDatabase: true);
     });
+    test('to_device queue of a previous version is sent after restart', () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'to_device_queue',
+      );
+      final path = join(directory.path, 'queue.sqlite');
+      final content = {
+        '@fox:example.org': {
+          '*': {'fox': 'hole'},
+        },
+      };
+
+      // Previous versions stored the entries with the same kind of id.
+      final before = await getDatabase(databasePath: path);
+      for (var i = 0; i < 5; i++) {
+        await before.insertIntoToDeviceQueue(
+          'foxies',
+          'before_restart_$i',
+          json.encode(content),
+        );
+      }
+      await before.close();
+
+      FakeMatrixApi.failToDevice = false;
+      FakeMatrixApi.calledEndpoints.clear();
+      final client = await getClient(databasePath: path);
+      await client.sendToDevice('bunny', 'after_restart', content);
+
+      for (var i = 0; i < 5; i++) {
+        final call = FakeMatrixApi
+            .calledEndpoints['/client/v3/sendToDevice/foxies/before_restart_$i'];
+        expect(call, isNotNull, reason: 'entry $i');
+        expect(json.decode(call!.first)['messages'], content);
+      }
+      expect(await client.database.getToDeviceEventQueue(), isEmpty);
+
+      await client.dispose(closeDatabase: true);
+      await directory.delete(recursive: true);
+    });
     test('startDirectChat', () async {
       await matrix.startDirectChat('@alice:example.com', waitForSync: false);
 
