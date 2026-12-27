@@ -3769,6 +3769,9 @@ class Client extends MatrixApi {
 
   bool _toDeviceQueueNeedsProcessing = true;
 
+  /// Counts finished inserts into the to_device queue.
+  int _toDeviceQueueInserts = 0;
+
   /// Processes the to_device queue and tries to send every entry.
   /// This function MAY throw an error, which just means the to_device queue wasn't
   /// proccessed all the way.
@@ -3777,9 +3780,14 @@ class Client extends MatrixApi {
     if (!_toDeviceQueueNeedsProcessing) {
       return;
     }
+    final insertsBefore = _toDeviceQueueInserts;
     final entries = await database.getToDeviceEventQueue();
     if (entries.isEmpty) {
-      _toDeviceQueueNeedsProcessing = false;
+      // An event queued while we were reading is not part of [entries]. It
+      // would stay in the queue until the next failure or restart.
+      if (insertsBefore == _toDeviceQueueInserts) {
+        _toDeviceQueueNeedsProcessing = false;
+      }
       return;
     }
     for (final entry in entries) {
@@ -3828,12 +3836,14 @@ class Client extends MatrixApi {
         s,
       );
       final database = this.database;
-      _toDeviceQueueNeedsProcessing = true;
       await database.insertIntoToDeviceQueue(
         eventType,
         txnId,
         json.encode(messages),
       );
+      // Only after the insert: a read which is still running has not seen it.
+      _toDeviceQueueInserts++;
+      _toDeviceQueueNeedsProcessing = true;
       rethrow;
     }
   }
