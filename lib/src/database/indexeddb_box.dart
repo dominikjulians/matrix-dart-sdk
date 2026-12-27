@@ -316,6 +316,15 @@ class Box<V> {
     return list;
   }
 
+  /// Gegenstück zu `sqflite_box.dart`. IndexedDB kann einen Wert nicht
+  /// teilweise ändern: Hier wird die ganze Liste geschrieben, wie bisher.
+  Future<void> listeAnfuegen(
+    String key,
+    V neu,
+    Object element, {
+    bool hinten = false,
+  }) => put(key, neu);
+
   Future<void> put(String key, V val, [IDBTransaction? txn]) async {
     if (boxCollection._txnCache != null) {
       boxCollection._txnCache!.add((txn) => put(key, val, txn));

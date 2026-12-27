@@ -486,6 +486,38 @@ class Box<V> {
     return;
   }
 
+  /// Fork 27.12.2026 (Dauerlast): [element] vorn (mit [hinten] am Ende) an
+  /// die gespeicherte JSON-Liste [key] anfügen, statt die ganze Liste neu zu
+  /// schreiben. In der Datenbank steht danach Zeichen für Zeichen dasselbe
+  /// wie nach [put]; ältere Fassungen lesen es unverändert.
+  ///
+  /// [neu] ist die vollständige Liste NACH dem Anfügen (für den
+  /// Zwischenspeicher). Steht darin nur das eine Element, gab es vorher keine
+  /// Liste zum Anfügen — dann schreibt [put].
+  Future<void> listeAnfuegen(
+    String key,
+    V neu,
+    Object element, {
+    bool hinten = false,
+  }) async {
+    if (neu is! List || neu.length < 2) return put(key, neu);
+    final text = jsonEncode(element);
+    final wert = hinten
+        ? "substr(v, 1, length(v) - 1) || ',' || ? || ']'"
+        : "'[' || ? || ',' || substr(v, 2)";
+    final sql = 'UPDATE $name SET v = $wert WHERE k = ? AND length(v) > 2';
+    final txn = boxCollection._activeBatch;
+    if (txn == null) {
+      final db = await boxCollection._bereit;
+      // Keine passende Zeile: lieber alles schreiben als etwas verlieren.
+      if (await db.rawUpdate(sql, [text, key]) != 1) return put(key, neu);
+    } else {
+      txn.rawUpdate(sql, [text, key]);
+    }
+    final bisher = (_cacheGroesse[key] ?? key.length) - key.length;
+    _merken(key, neu, bisher + text.length + 1);
+  }
+
   Future<void> delete(String key, [Batch? txn]) async {
     txn ??= boxCollection._activeBatch;
 

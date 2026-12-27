@@ -1190,12 +1190,14 @@ class MatrixSdkDatabase extends DatabaseApi with DatabaseFileStorage {
       );
 
       if (!eventIds.contains(eventId)) {
-        if (type == EventUpdateType.history) {
-          eventIds.add(eventId);
-        } else {
-          eventIds.insert(0, eventId);
-        }
-        await _timelineFragmentsBox.put(key, eventIds);
+        final hinten = type == EventUpdateType.history;
+        eventIds.insert(hinten ? eventIds.length : 0, eventId);
+        await _timelineFragmentsBox.listeAnfuegen(
+          key,
+          eventIds,
+          eventId,
+          hinten: hinten,
+        );
       } else if (status.isSynced &&
           prevStatus != null &&
           prevStatus.isSent &&
